@@ -1,8 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_error::ProgramError,
-    pubkey::Pubkey,
-};
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use strum::{EnumCount, EnumIter};
 
 use crate::{
@@ -221,7 +218,7 @@ impl ExternalPluginAdapter {
         external_plugin_adapter: &ExternalPluginAdapter,
         ctx: &PluginValidationContext,
     ) -> Result<ValidationResult, ProgramError> {
-        solana_program::msg!("ExternalPluginAdapter::validate_create");
+        solana_program_log::log("ExternalPluginAdapter::validate_create");
         match external_plugin_adapter {
             ExternalPluginAdapter::LifecycleHook(lifecycle_hook) => {
                 lifecycle_hook.validate_create(ctx)
@@ -334,7 +331,7 @@ impl ExternalPluginAdapter {
         && ctx.target_external_plugin.is_some()
         && ExternalPluginAdapterType::from(ctx.target_external_plugin.unwrap()) == ExternalPluginAdapterType::from(external_plugin_adapter)
         {
-            solana_program::msg!("{}:{}:Base:Approved", std::file!(), std::line!());
+            solana_program_log::log!("{}:{}:Base:Approved", std::file!(), std::line!());
             ValidationResult::Approved
         } else {
             ValidationResult::Pass
@@ -381,18 +378,18 @@ impl ExternalPluginAdapter {
     }
 
     /// Load and deserialize a plugin from an offset in the account.
-    pub fn load(account: &AccountInfo, offset: usize) -> Result<Self, ProgramError> {
-        let mut bytes: &[u8] = &(*account.data).borrow()[offset..];
+    pub fn load(account: &AccountView, offset: usize) -> Result<Self, ProgramError> {
+        let mut bytes: &[u8] = &account.try_borrow().unwrap()[offset..];
         Self::deserialize(&mut bytes).map_err(|error| {
-            msg!("Error: {}", error);
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::DeserializationError.into()
         })
     }
 
     /// Save and serialize a plugin to an offset in the account.
-    pub fn save(&self, account: &AccountInfo, offset: usize) -> ProgramResult {
-        borsh::to_writer(&mut account.data.borrow_mut()[offset..], self).map_err(|error| {
-            msg!("Error: {}", error);
+    pub fn save(&self, account: &AccountView, offset: usize) -> ProgramResult {
+        borsh::to_writer(&mut account.try_borrow_mut().unwrap()[offset..], self).map_err(|error| {
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::SerializationError.into()
         })
     }
@@ -500,7 +497,7 @@ pub enum ExtraAccount {
         /// Seeds used to derive the PDA.
         seeds: Vec<Seed>,
         /// Program ID if not the base address/program ID for the external plugin.
-        custom_program_id: Option<Pubkey>,
+        custom_program_id: Option<Address>,
         /// Account is a signer
         is_signer: bool,
         /// Account is writable.
@@ -509,7 +506,7 @@ pub enum ExtraAccount {
     /// Directly-specified address.
     Address {
         /// Address.
-        address: Pubkey,
+        address: Address,
         /// Account is a signer
         is_signer: bool,
         /// Account is writable.
@@ -520,41 +517,44 @@ pub enum ExtraAccount {
 impl ExtraAccount {
     pub(crate) fn derive(
         &self,
-        program_id: &Pubkey,
+        program_id: &Address,
         ctx: &PluginValidationContext,
-    ) -> Result<Pubkey, ProgramError> {
+    ) -> Result<Address, ProgramError> {
         match self {
             ExtraAccount::PreconfiguredProgram { .. } => {
                 let seeds = &[MPL_CORE_PREFIX.as_bytes()];
-                let (pubkey, _bump) = Pubkey::find_program_address(seeds, program_id);
+                let (pubkey, _bump) = Address::find_program_address(seeds, program_id);
                 Ok(pubkey)
             }
             ExtraAccount::PreconfiguredCollection { .. } => {
                 let collection = ctx
-                    .collection_info
+                    .collection_view
                     .ok_or(MplCoreError::MissingCollection)?
-                    .key;
+                    .address();
                 let seeds = &[MPL_CORE_PREFIX.as_bytes(), collection.as_ref()];
-                let (pubkey, _bump) = Pubkey::find_program_address(seeds, program_id);
+                let (pubkey, _bump) = Address::find_program_address(seeds, program_id);
                 Ok(pubkey)
             }
             ExtraAccount::PreconfiguredOwner { .. } => {
-                let asset_info = ctx.asset_info.ok_or(MplCoreError::MissingAsset)?;
+                let asset_info = ctx.asset_view.ok_or(MplCoreError::MissingAsset)?;
                 let owner = AssetV1::load(asset_info, 0)?.owner;
                 let seeds = &[MPL_CORE_PREFIX.as_bytes(), owner.as_ref()];
-                let (pubkey, _bump) = Pubkey::find_program_address(seeds, program_id);
+                let (pubkey, _bump) = Address::find_program_address(seeds, program_id);
                 Ok(pubkey)
             }
             ExtraAccount::PreconfiguredRecipient { .. } => {
-                let recipient = ctx.new_owner.ok_or(MplCoreError::MissingNewOwner)?.key;
+                let recipient = ctx
+                    .new_owner
+                    .ok_or(MplCoreError::MissingNewOwner)?
+                    .address();
                 let seeds = &[MPL_CORE_PREFIX.as_bytes(), recipient.as_ref()];
-                let (pubkey, _bump) = Pubkey::find_program_address(seeds, program_id);
+                let (pubkey, _bump) = Address::find_program_address(seeds, program_id);
                 Ok(pubkey)
             }
             ExtraAccount::PreconfiguredAsset { .. } => {
-                let asset = ctx.asset_info.ok_or(MplCoreError::MissingAsset)?.key;
+                let asset = ctx.asset_view.ok_or(MplCoreError::MissingAsset)?.address();
                 let seeds = &[MPL_CORE_PREFIX.as_bytes(), asset.as_ref()];
-                let (pubkey, _bump) = Pubkey::find_program_address(seeds, program_id);
+                let (pubkey, _bump) = Address::find_program_address(seeds, program_id);
                 Ok(pubkey)
             }
             ExtraAccount::CustomPda {
@@ -567,7 +567,7 @@ impl ExtraAccount {
                 // Convert the Vec of Vec into Vec of u8 slices.
                 let vec_of_slices: Vec<&[u8]> = seeds.iter().map(Vec::as_slice).collect();
 
-                let (pubkey, _bump) = Pubkey::find_program_address(
+                let (pubkey, _bump) = Address::find_program_address(
                     &vec_of_slices,
                     custom_program_id.as_ref().unwrap_or(program_id),
                 );
@@ -589,15 +589,15 @@ fn transform_seeds(
         match seed {
             Seed::Collection => {
                 let collection = ctx
-                    .collection_info
+                    .collection_view
                     .ok_or(MplCoreError::MissingCollection)?
-                    .key
+                    .address()
                     .as_ref()
                     .to_vec();
                 transformed_seeds.push(collection);
             }
             Seed::Owner => {
-                let asset_info = ctx.asset_info.ok_or(MplCoreError::MissingAsset)?;
+                let asset_info = ctx.asset_view.ok_or(MplCoreError::MissingAsset)?;
                 let owner = AssetV1::load(asset_info, 0)?.owner.as_ref().to_vec();
                 transformed_seeds.push(owner);
             }
@@ -605,16 +605,16 @@ fn transform_seeds(
                 let recipient = ctx
                     .new_owner
                     .ok_or(MplCoreError::MissingNewOwner)?
-                    .key
+                    .address()
                     .as_ref()
                     .to_vec();
                 transformed_seeds.push(recipient);
             }
             Seed::Asset => {
                 let asset = ctx
-                    .asset_info
+                    .asset_view
                     .ok_or(MplCoreError::MissingAsset)?
-                    .key
+                    .address()
                     .as_ref()
                     .to_vec();
                 transformed_seeds.push(asset);
@@ -645,7 +645,7 @@ pub enum Seed {
     /// Insert the asset `Pubkey`.
     Asset,
     /// Insert the specified `Pubkey`.
-    Address(Pubkey),
+    Address(Address),
     /// Insert the specified bytes.
     Bytes(Vec<u8>),
 }
@@ -704,13 +704,13 @@ pub enum ExternalPluginAdapterUpdateInfo {
 )]
 pub enum ExternalPluginAdapterKey {
     /// Lifecycle Hook.
-    LifecycleHook(Pubkey),
+    LifecycleHook(Address),
     /// Oracle.
-    Oracle(Pubkey),
+    Oracle(Address),
     /// App Data.
     AppData(Authority),
     /// Linked Lifecycle Hook.
-    LinkedLifecycleHook(Pubkey),
+    LinkedLifecycleHook(Address),
     /// Linked App Data.
     LinkedAppData(Authority),
     /// Data Section.
@@ -724,14 +724,14 @@ pub enum ExternalPluginAdapterKey {
 )]
 pub enum LinkedDataKey {
     /// Lifecycle Hook.
-    LinkedLifecycleHook(Pubkey),
+    LinkedLifecycleHook(Address),
     /// Linked App Data.
     LinkedAppData(Authority),
 }
 
 impl ExternalPluginAdapterKey {
     pub(crate) fn from_record(
-        account: &AccountInfo,
+        account: &AccountView,
         external_registry_record: &ExternalRegistryRecord,
     ) -> Result<Self, ProgramError> {
         let pubkey_or_authority_offset = external_registry_record
@@ -741,35 +741,38 @@ impl ExternalPluginAdapterKey {
 
         match external_registry_record.plugin_type {
             ExternalPluginAdapterType::LifecycleHook => {
-                let pubkey =
-                    Pubkey::deserialize(&mut &account.data.borrow()[pubkey_or_authority_offset..])?;
+                let pubkey = Address::deserialize(
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
+                )?;
                 Ok(Self::LifecycleHook(pubkey))
             }
             ExternalPluginAdapterType::LinkedLifecycleHook => {
-                let pubkey =
-                    Pubkey::deserialize(&mut &account.data.borrow()[pubkey_or_authority_offset..])?;
+                let pubkey = Address::deserialize(
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
+                )?;
                 Ok(Self::LinkedLifecycleHook(pubkey))
             }
             ExternalPluginAdapterType::Oracle => {
-                let pubkey =
-                    Pubkey::deserialize(&mut &account.data.borrow()[pubkey_or_authority_offset..])?;
+                let pubkey = Address::deserialize(
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
+                )?;
                 Ok(Self::Oracle(pubkey))
             }
             ExternalPluginAdapterType::AppData => {
                 let authority = Authority::deserialize(
-                    &mut &account.data.borrow()[pubkey_or_authority_offset..],
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
                 )?;
                 Ok(Self::AppData(authority))
             }
             ExternalPluginAdapterType::LinkedAppData => {
                 let authority = Authority::deserialize(
-                    &mut &account.data.borrow()[pubkey_or_authority_offset..],
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
                 )?;
                 Ok(Self::LinkedAppData(authority))
             }
             ExternalPluginAdapterType::DataSection => {
                 let linked_data_key = LinkedDataKey::deserialize(
-                    &mut &account.data.borrow()[pubkey_or_authority_offset..],
+                    &mut &account.try_borrow().unwrap()[pubkey_or_authority_offset..],
                 )?;
                 Ok(Self::DataSection(linked_data_key))
             }
@@ -812,7 +815,7 @@ mod test {
     #[test]
     fn test_external_plugin_adapter_type_size() {
         for fixture in ExternalPluginAdapterType::iter() {
-            let serialized = fixture.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&fixture).unwrap();
             assert_eq!(
                 serialized.len(),
                 fixture.len(),
@@ -825,7 +828,7 @@ mod test {
     #[test]
     fn test_hookable_lifecycle_event_size() {
         for fixture in HookableLifecycleEvent::iter() {
-            let serialized = fixture.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&fixture).unwrap();
             assert_eq!(
                 serialized.len(),
                 fixture.len(),

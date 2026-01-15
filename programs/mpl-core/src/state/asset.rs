@@ -1,9 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use shank::ShankAccount;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, program_error::ProgramError,
-    pubkey::Pubkey,
-};
 use std::mem::size_of;
 
 use crate::{
@@ -20,7 +17,7 @@ pub struct AssetV1 {
     /// The account discriminator.
     pub key: Key, //1
     /// The owner of the asset.
-    pub owner: Pubkey, //32
+    pub owner: Address, //32
     /// The update authority of the asset.
     pub update_authority: UpdateAuthority, //33
     /// The name of the asset.
@@ -42,7 +39,7 @@ impl AssetV1 {
 
     /// Create a new `Asset` with correct `Key` and `seq` of None.
     pub fn new(
-        owner: Pubkey,
+        owner: Address,
         update_authority: UpdateAuthority,
         name: String,
         uri: String,
@@ -58,7 +55,7 @@ impl AssetV1 {
     }
 
     /// If `asset.seq` is `Some(_)` then increment and save asset to account space.
-    pub fn increment_seq_and_save(&mut self, account: &AccountInfo) -> ProgramResult {
+    pub fn increment_seq_and_save(&mut self, account: &AccountView) -> ProgramResult {
         if let Some(seq) = &mut self.seq {
             *seq = seq.saturating_add(1);
             self.save(account, 0)?;
@@ -145,7 +142,7 @@ impl AssetV1 {
     /// Validate the create lifecycle event.
     pub fn validate_create(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _new_plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -159,7 +156,7 @@ impl AssetV1 {
     /// Validate the add plugin lifecycle event.
     pub fn validate_add_plugin(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         new_plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -170,8 +167,8 @@ impl AssetV1 {
 
         // If it's an owner managed plugin or a UA managed plugin and the asset
         // is not in a collection, then it can be added.
-        if (authority_info.key == &self.owner && new_plugin.manager() == Authority::Owner)
-            || (UpdateAuthority::Address(*authority_info.key) == self.update_authority
+        if (authority_view.address() == &self.owner && new_plugin.manager() == Authority::Owner)
+            || (UpdateAuthority::Address(*authority_view.address()) == self.update_authority
                 && new_plugin.manager() == Authority::UpdateAuthority)
         {
             approve!()
@@ -183,7 +180,7 @@ impl AssetV1 {
     /// Validate the remove plugin lifecycle event.
     pub fn validate_remove_plugin(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin_to_remove: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -193,8 +190,8 @@ impl AssetV1 {
         };
 
         if (plugin.manager() == Authority::UpdateAuthority
-            && self.update_authority == UpdateAuthority::Address(*authority_info.key))
-            || (plugin.manager() == Authority::Owner && authority_info.key == &self.owner)
+            && self.update_authority == UpdateAuthority::Address(*authority_view.address()))
+            || (plugin.manager() == Authority::Owner && authority_view.address() == &self.owner)
         {
             approve!()
         } else {
@@ -205,7 +202,7 @@ impl AssetV1 {
     /// Validate the update plugin lifecycle event.
     pub fn validate_update_plugin(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -215,14 +212,14 @@ impl AssetV1 {
     /// Validate the approve plugin authority lifecycle event.
     pub fn validate_approve_plugin_authority(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
         if let Some(plugin) = plugin {
             if (plugin.manager() == Authority::UpdateAuthority
-                && self.update_authority == UpdateAuthority::Address(*authority_info.key))
-                || (plugin.manager() == Authority::Owner && authority_info.key == &self.owner)
+                && self.update_authority == UpdateAuthority::Address(*authority_view.address()))
+                || (plugin.manager() == Authority::Owner && authority_view.address() == &self.owner)
             {
                 approve!()
             } else {
@@ -236,14 +233,14 @@ impl AssetV1 {
     /// Validate the revoke plugin authority lifecycle event.
     pub fn validate_revoke_plugin_authority(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
         if let Some(plugin) = plugin {
             if (plugin.manager() == Authority::UpdateAuthority
-                && self.update_authority == UpdateAuthority::Address(*authority_info.key))
-                || (plugin.manager() == Authority::Owner && authority_info.key == &self.owner)
+                && self.update_authority == UpdateAuthority::Address(*authority_view.address()))
+                || (plugin.manager() == Authority::Owner && authority_view.address() == &self.owner)
             {
                 approve!()
             } else {
@@ -257,11 +254,11 @@ impl AssetV1 {
     /// Validate the update lifecycle event.
     pub fn validate_update(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.update_authority.key() {
+        if authority_view.address() == &self.update_authority.key() {
             approve!()
         } else {
             abstain!()
@@ -271,11 +268,11 @@ impl AssetV1 {
     /// Validate the burn lifecycle event.
     pub fn validate_burn(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.owner {
+        if authority_view.address() == &self.owner {
             approve!()
         } else {
             abstain!()
@@ -285,11 +282,11 @@ impl AssetV1 {
     /// Validate the transfer lifecycle event.
     pub fn validate_transfer(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.owner {
+        if authority_view.address() == &self.owner {
             approve!()
         } else {
             abstain!()
@@ -299,11 +296,11 @@ impl AssetV1 {
     /// Validate the compress lifecycle event.
     pub fn validate_compress(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.owner {
+        if authority_view.address() == &self.owner {
             approve!()
         } else {
             abstain!()
@@ -313,11 +310,11 @@ impl AssetV1 {
     /// Validate the decompress lifecycle event.
     pub fn validate_decompress(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.owner {
+        if authority_view.address() == &self.owner {
             approve!()
         } else {
             abstain!()
@@ -327,11 +324,11 @@ impl AssetV1 {
     /// Validate the execute lifecycle event.
     pub fn validate_execute(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.owner {
+        if authority_view.address() == &self.owner {
             approve!()
         } else {
             abstain!()
@@ -341,12 +338,12 @@ impl AssetV1 {
     /// Validate the add external plugin adapter lifecycle event.
     pub fn validate_add_external_plugin_adapter(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _new_plugin: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
         // If it's not in a collection, then it can be added.
-        if UpdateAuthority::Address(*authority_info.key) == self.update_authority {
+        if UpdateAuthority::Address(*authority_view.address()) == self.update_authority {
             approve!()
         } else {
             abstain!()
@@ -356,11 +353,11 @@ impl AssetV1 {
     /// Validate the remove external plugin adapter lifecycle event.
     pub fn validate_remove_external_plugin_adapter(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _plugin_to_remove: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if self.update_authority == UpdateAuthority::Address(*authority_info.key) {
+        if self.update_authority == UpdateAuthority::Address(*authority_view.address()) {
             approve!()
         } else {
             abstain!()
@@ -370,7 +367,7 @@ impl AssetV1 {
     /// Validate the update external plugin adapter lifecycle event.
     pub fn validate_update_external_plugin_adapter(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _plugin: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -420,7 +417,7 @@ impl CoreAsset for AssetV1 {
         self.update_authority.clone()
     }
 
-    fn owner(&self) -> &Pubkey {
+    fn owner(&self) -> &Address {
         &self.owner
     }
 }
@@ -434,7 +431,7 @@ mod tests {
         let assets = vec![
             AssetV1 {
                 key: Key::AssetV1,
-                owner: Pubkey::default(),
+                owner: Address::default(),
                 update_authority: UpdateAuthority::None,
                 name: "".to_string(),
                 uri: "".to_string(),
@@ -442,23 +439,23 @@ mod tests {
             },
             AssetV1 {
                 key: Key::AssetV1,
-                owner: Pubkey::default(),
-                update_authority: UpdateAuthority::Address(Pubkey::default()),
+                owner: Address::default(),
+                update_authority: UpdateAuthority::Address(Address::default()),
                 name: "test".to_string(),
                 uri: "test".to_string(),
                 seq: None,
             },
             AssetV1 {
                 key: Key::AssetV1,
-                owner: Pubkey::default(),
-                update_authority: UpdateAuthority::Collection(Pubkey::default()),
+                owner: Address::default(),
+                update_authority: UpdateAuthority::Collection(Address::default()),
                 name: "test2".to_string(),
                 uri: "test2".to_string(),
                 seq: Some(1),
             },
         ];
         for asset in assets {
-            let serialized = asset.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&asset).unwrap();
             assert_eq!(serialized.len(), asset.len());
         }
     }

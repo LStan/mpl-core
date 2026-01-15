@@ -1,20 +1,22 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, program::invoke,
-    program_memory::sol_memcpy, rent::Rent, system_instruction, system_program, sysvar::Sysvar,
+use pinocchio::{
+    error::ProgramError,
+    sysvars::{rent::Rent, Sysvar},
+    AccountView, ProgramResult,
 };
+use pinocchio_system::instructions::CreateAccount;
+use solana_program_memory::sol_memcpy;
 use std::collections::HashSet;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::CreateCollectionV2Accounts,
     plugins::{
         create_meta_idempotent, create_plugin_meta, initialize_external_plugin_adapter,
         initialize_plugin, BubblegumV2, CheckResult, ExternalPluginAdapterInitInfo, Plugin,
         PluginAuthorityPair, PluginType, PluginValidationContext, ValidationResult,
     },
     state::{Authority, CollectionV1, Key},
+    utils::{assert_signer, to_optional_account},
 };
 
 #[repr(C)]
@@ -45,70 +47,73 @@ impl From<CreateCollectionV1Args> for CreateCollectionV2Args {
     }
 }
 
-pub(crate) fn create_collection_v1<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn create_collection_v1(
+    accounts: &[AccountView],
     args: CreateCollectionV1Args,
 ) -> ProgramResult {
     process_create_collection(accounts, CreateCollectionV2Args::from(args))
 }
-pub(crate) fn create_collection_v2<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn create_collection_v2(
+    accounts: &[AccountView],
     args: CreateCollectionV2Args,
 ) -> ProgramResult {
     process_create_collection(accounts, args)
 }
 
-pub(crate) fn process_create_collection<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn process_create_collection(
+    accounts: &[AccountView],
     args: CreateCollectionV2Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = CreateCollectionV2Accounts::context(accounts)?;
+    let [collection_view, update_authority_view, payer_view, system_program, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let update_authority_view = to_optional_account(update_authority_view);
     let rent = Rent::get()?;
 
     // Guards.
-    assert_signer(ctx.accounts.collection)?;
-    assert_signer(ctx.accounts.payer)?;
-    let authority = ctx.accounts.update_authority.unwrap_or(ctx.accounts.payer);
+    assert_signer(collection_view)?;
+    assert_signer(payer_view)?;
+    let authority = update_authority_view.unwrap_or(payer_view);
 
-    if *ctx.accounts.system_program.key != system_program::ID {
+    if *system_program.address() != pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
     let new_collection = CollectionV1 {
         key: Key::CollectionV1,
-        update_authority: *authority.key,
+        update_authority: *authority.address(),
         name: args.name,
         uri: args.uri,
         num_minted: 0,
         current_size: 0,
     };
 
-    let serialized_data = new_collection.try_to_vec()?;
+    let serialized_data = borsh::to_vec(&new_collection)?;
 
-    let lamports = rent.minimum_balance(serialized_data.len());
+    let lamports = rent.try_minimum_balance(serialized_data.len())?;
 
     // CPI to the System Program.
-    invoke(
-        &system_instruction::create_account(
-            ctx.accounts.payer.key,
-            ctx.accounts.collection.key,
-            lamports,
-            serialized_data.len() as u64,
-            &crate::ID,
-        ),
-        &[
-            ctx.accounts.payer.clone(),
-            ctx.accounts.collection.clone(),
-            ctx.accounts.system_program.clone(),
-        ],
-    )?;
+    CreateAccount {
+        from: payer_view,
+        to: collection_view,
+        lamports,
+        space: serialized_data.len() as u64,
+        owner: &crate::ID,
+    }
+    .invoke()?;
 
-    sol_memcpy(
-        &mut ctx.accounts.collection.try_borrow_mut_data()?,
-        &serialized_data,
-        serialized_data.len(),
-    );
+    // SAFETY: We just created the account with the correct size.
+    unsafe {
+        sol_memcpy(
+            &mut collection_view.try_borrow_mut()?,
+            &serialized_data,
+            serialized_data.len(),
+        );
+    }
 
     let mut approved = true;
     let mut force_approved = false;
@@ -116,12 +121,7 @@ pub(crate) fn process_create_collection<'a>(
     if let Some(plugins) = args.plugins {
         if !plugins.is_empty() {
             let (header_offset, mut plugin_header, mut plugin_registry) =
-                create_plugin_meta::<CollectionV1>(
-                    &new_collection,
-                    ctx.accounts.collection,
-                    ctx.accounts.payer,
-                    ctx.accounts.system_program,
-                )?;
+                create_plugin_meta::<CollectionV1>(&new_collection, collection_view, payer_view)?;
 
             // See if the new collection will have the Bubblegum V2 plugin.
             has_bubblegum_v2 = plugins
@@ -159,10 +159,10 @@ pub(crate) fn process_create_collection<'a>(
                 if PluginType::check_create(&plugin_type) != CheckResult::None {
                     let validation_ctx = PluginValidationContext {
                         accounts,
-                        asset_info: None,
-                        collection_info: Some(ctx.accounts.collection),
+                        asset_view: None,
+                        collection_view: Some(collection_view),
                         self_authority: &plugin.authority.unwrap_or(plugin.plugin.manager()),
-                        authority_info: ctx.accounts.payer,
+                        authority_view: payer_view,
                         resolved_authorities: None,
                         new_owner: None,
                         new_asset_authority: None,
@@ -197,9 +197,8 @@ pub(crate) fn process_create_collection<'a>(
                     header_offset,
                     &mut plugin_header,
                     &mut plugin_registry,
-                    ctx.accounts.collection,
-                    ctx.accounts.payer,
-                    ctx.accounts.system_program,
+                    collection_view,
+                    payer_view,
                 )?;
             }
         }
@@ -212,11 +211,7 @@ pub(crate) fn process_create_collection<'a>(
             }
 
             let (_, header_offset, mut plugin_header, mut plugin_registry) =
-                create_meta_idempotent::<CollectionV1>(
-                    ctx.accounts.collection,
-                    ctx.accounts.payer,
-                    ctx.accounts.system_program,
-                )?;
+                create_meta_idempotent::<CollectionV1>(collection_view, payer_view)?;
             for plugin_init_info in &plugins {
                 if let ExternalPluginAdapterInitInfo::DataSection(_) = plugin_init_info {
                     return Err(MplCoreError::CannotAddDataSection.into());
@@ -227,9 +222,8 @@ pub(crate) fn process_create_collection<'a>(
                     header_offset,
                     &mut plugin_header,
                     &mut plugin_registry,
-                    ctx.accounts.collection,
-                    ctx.accounts.payer,
-                    ctx.accounts.system_program,
+                    collection_view,
+                    payer_view,
                     None,
                 )?;
             }

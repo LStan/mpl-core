@@ -16,9 +16,7 @@ pub use utils::*;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use num_derive::ToPrimitive;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_error::ProgramError,
-};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 use strum::{EnumCount, EnumIter};
 
 use crate::{
@@ -75,18 +73,18 @@ impl Plugin {
     }
 
     /// Load and deserialize a plugin from an offset in the account.
-    pub fn load(account: &AccountInfo, offset: usize) -> Result<Self, ProgramError> {
-        let mut bytes: &[u8] = &(*account.data).borrow()[offset..];
+    pub fn load(account: &AccountView, offset: usize) -> Result<Self, ProgramError> {
+        let mut bytes: &[u8] = &account.try_borrow().unwrap()[offset..];
         Self::deserialize(&mut bytes).map_err(|error| {
-            msg!("Error: {}", error);
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::DeserializationError.into()
         })
     }
 
     /// Save and serialize a plugin to an offset in the account.
-    pub fn save(&self, account: &AccountInfo, offset: usize) -> ProgramResult {
-        borsh::to_writer(&mut account.data.borrow_mut()[offset..], self).map_err(|error| {
-            msg!("Error: {}", error);
+    pub fn save(&self, account: &AccountView, offset: usize) -> ProgramResult {
+        borsh::to_writer(&mut account.try_borrow_mut().unwrap()[offset..], self).map_err(|error| {
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::SerializationError.into()
         })
     }
@@ -272,7 +270,7 @@ impl PluginType {
             PluginType::VerifiedCreators => Authority::UpdateAuthority,
             PluginType::Autograph => Authority::Owner,
             PluginType::BubblegumV2 => Authority::Address {
-                address: mpl_bubblegum::ID,
+                address: crate::MPL_BUBBLEGUM_ID,
             },
             PluginType::FreezeExecute => Authority::Owner,
             PluginType::PermanentFreezeExecute => Authority::UpdateAuthority,
@@ -290,7 +288,7 @@ pub(crate) struct PluginAuthorityPair {
 
 #[cfg(test)]
 mod test {
-    use solana_program::pubkey::Pubkey;
+    use pinocchio::Address;
     use strum::IntoEnumIterator;
 
     use super::*;
@@ -338,7 +336,7 @@ mod test {
         );
 
         for fixture in plugins {
-            let serialized = fixture.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&fixture).unwrap();
             assert_eq!(
                 serialized.len(),
                 fixture.len(),
@@ -361,7 +359,7 @@ mod test {
                 Plugin::Royalties(Royalties {
                     basis_points: 1,
                     creators: vec![Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 1,
                     }],
                     rule_set: RuleSet::ProgramAllowList(vec![]),
@@ -370,40 +368,43 @@ mod test {
                     basis_points: 2,
                     creators: vec![
                         Creator {
-                            address: Pubkey::default(),
+                            address: Address::default(),
                             percentage: 2,
                         },
                         Creator {
-                            address: Pubkey::default(),
+                            address: Address::default(),
                             percentage: 3,
                         },
                     ],
-                    rule_set: RuleSet::ProgramDenyList(vec![Pubkey::default()]),
+                    rule_set: RuleSet::ProgramDenyList(vec![Address::default()]),
                 }),
                 Plugin::Royalties(Royalties {
                     basis_points: 3,
                     creators: vec![
                         Creator {
-                            address: Pubkey::default(),
+                            address: Address::default(),
                             percentage: 3,
                         },
                         Creator {
-                            address: Pubkey::default(),
+                            address: Address::default(),
                             percentage: 4,
                         },
                         Creator {
-                            address: Pubkey::default(),
+                            address: Address::default(),
                             percentage: 5,
                         },
                     ],
-                    rule_set: RuleSet::ProgramDenyList(vec![Pubkey::default(), Pubkey::default()]),
+                    rule_set: RuleSet::ProgramDenyList(vec![
+                        Address::default(),
+                        Address::default(),
+                    ]),
                 }),
             ],
             vec![Plugin::FreezeDelegate(FreezeDelegate { frozen: true })],
             vec![Plugin::BurnDelegate(BurnDelegate {})],
             vec![Plugin::TransferDelegate(TransferDelegate {})],
             vec![Plugin::UpdateDelegate(UpdateDelegate {
-                additional_delegates: vec![Pubkey::default(), Pubkey::default()],
+                additional_delegates: vec![Address::default(), Address::default()],
             })],
             vec![Plugin::PermanentFreezeDelegate(PermanentFreezeDelegate {
                 frozen: true,
@@ -434,13 +435,13 @@ mod test {
             vec![Plugin::ImmutableMetadata(ImmutableMetadata {})],
             vec![Plugin::VerifiedCreators(VerifiedCreators {
                 signatures: vec![VerifiedCreatorsSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     verified: true,
                 }],
             })],
             vec![Plugin::Autograph(Autograph {
                 signatures: vec![AutographSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     message: "test".to_string(),
                 }],
             })],
@@ -459,7 +460,7 @@ mod test {
 
         for fixtures in plugins {
             for fixture in fixtures {
-                let serialized = fixture.try_to_vec().unwrap();
+                let serialized = borsh::to_vec(&fixture).unwrap();
                 assert_eq!(
                     serialized.len(),
                     fixture.len(),
@@ -473,7 +474,7 @@ mod test {
     #[test]
     fn test_plugin_type_size() {
         for fixture in PluginType::iter() {
-            let serialized = fixture.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&fixture).unwrap();
             assert_eq!(
                 serialized.len(),
                 fixture.len(),

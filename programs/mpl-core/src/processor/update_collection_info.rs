@@ -1,16 +1,13 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, pubkey::Pubkey};
+use pinocchio::{address::address, error::ProgramError, AccountView, Address, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::UpdateCollectionInfoV1Accounts,
     state::{CollectionV1, SolanaAccount},
-    utils::fetch_core_data,
+    utils::{assert_signer, fetch_core_data},
 };
 
-pub const BUBBLEGUM_SIGNER: Pubkey =
-    solana_program::pubkey!("CbNY3JiXdXNE9tPNEk1aRZVEkWdj2v7kfJLNQwZZgpXk");
+pub const BUBBLEGUM_SIGNER: Address = address!("CbNY3JiXdXNE9tPNEk1aRZVEkWdj2v7kfJLNQwZZgpXk");
 
 #[repr(C)]
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Debug, Clone)]
@@ -30,22 +27,24 @@ pub(crate) struct UpdateCollectionInfoV1Args {
     amount: u32,
 }
 
-pub(crate) fn update_collection_info<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn update_collection_info(
+    accounts: &[AccountView],
     args: UpdateCollectionInfoV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = UpdateCollectionInfoV1Accounts::context(accounts)?;
+    let [collection_view, bubblegum_signer, _remaining_accounts @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
 
     // Guards.
-    assert_signer(ctx.accounts.bubblegum_signer)?;
+    assert_signer(bubblegum_signer)?;
 
     // This instruction can only be called by the Bubblegum program.
-    if *ctx.accounts.bubblegum_signer.key != BUBBLEGUM_SIGNER {
+    if *bubblegum_signer.address() != BUBBLEGUM_SIGNER {
         return Err(MplCoreError::InvalidAuthority.into());
     }
 
-    let (mut collection, _, _) = fetch_core_data::<CollectionV1>(ctx.accounts.collection)?;
+    let (mut collection, _, _) = fetch_core_data::<CollectionV1>(collection_view)?;
 
     match args.update_type {
         UpdateType::Mint => {
@@ -60,7 +59,7 @@ pub(crate) fn update_collection_info<'a>(
         }
     }
 
-    collection.save(ctx.accounts.collection, 0)?;
+    collection.save(collection_view, 0)?;
 
     Ok(())
 }

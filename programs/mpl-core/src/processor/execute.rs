@@ -1,21 +1,19 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo,
-    entrypoint::ProgramResult,
-    instruction::{AccountMeta, Instruction},
-    msg,
-    program::{invoke, invoke_signed},
-    pubkey::Pubkey,
-    system_instruction, system_program,
+use pinocchio::{
+    cpi::{invoke_signed_with_slice, Signer},
+    error::ProgramError,
+    instruction::{seeds, InstructionAccount, InstructionView},
+    AccountView, Address, ProgramResult,
 };
+use pinocchio_system::instructions::Transfer;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::ExecuteV1Accounts,
     plugins::{Plugin, PluginType},
     state::{get_execute_fee, AssetV1, CollectionV1, Key},
-    utils::{load_key, resolve_authority, validate_asset_permissions},
+    utils::{
+        assert_signer, load_key, resolve_authority, to_optional_account, validate_asset_permissions,
+    },
 };
 
 const PREFIX: &str = "mpl-core-execute";
@@ -26,32 +24,39 @@ pub(crate) struct ExecuteV1Args {
     pub instruction_data: Vec<u8>,
 }
 
-pub(crate) fn execute<'a>(accounts: &'a [AccountInfo<'a>], args: ExecuteV1Args) -> ProgramResult {
+pub(crate) fn execute(accounts: &[AccountView], args: ExecuteV1Args) -> ProgramResult {
     // Accounts.
-    let ctx = ExecuteV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, asset_signer, payer_view, authority_view, system_program, program_id, remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
 
     // Guards.
-    if ctx.accounts.asset.owner != &crate::ID {
+    if !asset_view.owned_by(&crate::ID) {
         return Err(MplCoreError::InvalidAsset.into());
     }
 
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if *ctx.accounts.system_program.key != system_program::ID {
+    if *system_program.address() != pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Update plugin for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Update plugin for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
     let (mut asset, _, _) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         None,
@@ -69,64 +74,67 @@ pub(crate) fn execute<'a>(accounts: &'a [AccountInfo<'a>], args: ExecuteV1Args) 
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
-    invoke(
-        &system_instruction::transfer(
-            ctx.accounts.payer.key,
-            ctx.accounts.asset.key,
-            get_execute_fee()?,
-        ),
-        &[ctx.accounts.payer.clone(), ctx.accounts.asset.clone()],
-    )?;
+    Transfer {
+        from: payer_view,
+        to: asset_view,
+        lamports: get_execute_fee()?,
+    }
+    .invoke()?;
 
     process_execute(
-        ctx.accounts.asset.key,
-        ctx.accounts.asset_signer.key,
-        ctx.accounts.program_id.key,
+        asset_view.address(),
+        asset_signer.address(),
+        program_id.address(),
         args.instruction_data,
-        ctx.remaining_accounts,
+        remaining_accounts,
     )
 }
 
 fn process_execute(
-    asset_key: &Pubkey,
-    asset_signer: &Pubkey,
-    program_id: &Pubkey,
+    asset_key: &Address,
+    asset_signer: &Address,
+    program_id: &Address,
     instruction_data: Vec<u8>,
-    remaining_accounts: &[AccountInfo],
+    remaining_accounts: &[AccountView],
 ) -> ProgramResult {
     let (pda, bump) =
-        Pubkey::find_program_address(&[PREFIX.as_bytes(), asset_key.as_ref()], &crate::ID);
+        Address::find_program_address(&[PREFIX.as_bytes(), asset_key.as_ref()], &crate::ID);
 
     if pda != *asset_signer {
         return Err(MplCoreError::InvalidExecutePda.into());
     }
 
-    invoke_signed(
-        &Instruction {
-            program_id: *program_id,
-            accounts: remaining_accounts
-                .iter()
-                .map(|account| {
-                    if *account.key == *asset_signer {
-                        AccountMeta {
-                            pubkey: *account.key,
-                            is_signer: true,
-                            is_writable: account.is_writable,
-                        }
-                    } else {
-                        AccountMeta {
-                            pubkey: *account.key,
-                            is_signer: account.is_signer,
-                            is_writable: account.is_writable,
-                        }
-                    }
-                })
-                .collect(),
-            data: instruction_data,
-        },
-        remaining_accounts,
-        &[&[PREFIX.as_bytes(), asset_key.as_ref(), &[bump]]],
+    let instruction_accounts = remaining_accounts
+        .iter()
+        .map(|account| {
+            if *account.address() == *asset_signer {
+                InstructionAccount::new(account.address(), account.is_writable(), true)
+            } else {
+                InstructionAccount::new(
+                    account.address(),
+                    account.is_writable(),
+                    account.is_signer(),
+                )
+            }
+        })
+        .collect::<Vec<InstructionAccount<'_>>>(); // FIXME: optimize
+
+    let instruction = InstructionView {
+        program_id,
+        accounts: &instruction_accounts,
+        data: instruction_data.as_slice(),
+    };
+    let accounts: &[&AccountView] = &remaining_accounts.iter().collect::<Vec<_>>(); // FIXME: optimize
+
+    invoke_signed_with_slice(
+        &instruction,
+        accounts,
+        &[Signer::from(&seeds!(
+            PREFIX.as_bytes(),
+            asset_key.as_ref(),
+            &[bump]
+        ))],
     )
 }

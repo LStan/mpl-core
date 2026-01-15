@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::{
     error::MplCoreError,
@@ -15,7 +15,7 @@ use crate::{
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq, Hash)]
 pub struct AutographSignature {
     /// The address of the creator.
-    pub address: Pubkey, // 32
+    pub address: Address, // 32
     /// The message of the creator.
     pub message: String, // 4 + len
 }
@@ -45,7 +45,7 @@ impl Autograph {
 fn validate_autograph(
     new_autograph: &Autograph,
     autograph: Option<&Autograph>,
-    authority: &Pubkey,
+    authority: &Address,
     is_plugin_authority: bool,
 ) -> Result<ValidationResult, ProgramError> {
     let existing_map = autograph.map_or_else(BTreeMap::new, |autograph| {
@@ -53,7 +53,7 @@ fn validate_autograph(
             .signatures
             .iter()
             .map(|sig| (sig.address, sig))
-            .collect::<BTreeMap<Pubkey, &AutographSignature>>()
+            .collect::<BTreeMap<Address, &AutographSignature>>()
     });
 
     for sig in new_autograph.signatures.iter() {
@@ -61,13 +61,13 @@ fn validate_autograph(
         match existing_map.get(&sig.address) {
             Some(existing_sig) => {
                 if existing_sig.message != sig.message {
-                    solana_program::msg!("Autograph: Rejected");
+                    solana_program_log::log("Autograph: Rejected");
                     return Err(MplCoreError::InvalidPluginOperation.into());
                 }
             }
             None => {
                 if &sig.address != authority {
-                    solana_program::msg!("Autograph: Rejected");
+                    solana_program_log::log("Autograph: Rejected");
                     return Err(MplCoreError::MissingSigner.into());
                 }
             }
@@ -81,7 +81,7 @@ fn validate_autograph(
         .collect();
 
     if new_autograph.signatures.len() != new_signatures.len() {
-        solana_program::msg!("Autograph: Rejected");
+        solana_program_log::log("Autograph: Rejected");
         return Err(MplCoreError::InvalidPluginSetting.into());
     }
 
@@ -89,7 +89,7 @@ fn validate_autograph(
         // only the plugin authority can remove signatures
         for (key, _) in existing_map.iter() {
             if !new_signatures.contains(key) {
-                solana_program::msg!("Autograph: Rejected");
+                solana_program_log::log("Autograph: Rejected");
                 return Err(MplCoreError::MissingSigner.into());
             }
         }
@@ -103,7 +103,7 @@ impl PluginValidation for Autograph {
         &self,
         ctx: &PluginValidationContext,
     ) -> Result<ValidationResult, ProgramError> {
-        validate_autograph(self, None, ctx.authority_info.key, true)
+        validate_autograph(self, None, ctx.authority_view.address(), true)
     }
 
     fn validate_add_plugin(
@@ -112,7 +112,7 @@ impl PluginValidation for Autograph {
     ) -> Result<ValidationResult, ProgramError> {
         match ctx.target_plugin {
             Some(Plugin::Autograph(_autograph)) => {
-                validate_autograph(self, None, ctx.authority_info.key, true)?;
+                validate_autograph(self, None, ctx.authority_view.address(), true)?;
                 approve!()
             }
             _ => abstain!(),
@@ -131,7 +131,7 @@ impl PluginValidation for Autograph {
                 validate_autograph(
                     autograph,
                     Some(self),
-                    ctx.authority_info.key,
+                    ctx.authority_view.address(),
                     resolved_authorities.contains(ctx.self_authority),
                 )?;
                 approve!()
@@ -154,17 +154,17 @@ mod tests {
     #[test]
     fn test_autograph_signature_len() {
         let autograph_signature = AutographSignature {
-            address: Pubkey::default(),
+            address: Address::default(),
             message: "test".to_string(),
         };
-        let serialized = autograph_signature.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&autograph_signature).unwrap();
         assert_eq!(serialized.len(), autograph_signature.len());
     }
 
     #[test]
     fn test_autograph_default_len() {
         let autograph = Autograph { signatures: vec![] };
-        let serialized = autograph.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&autograph).unwrap();
         assert_eq!(serialized.len(), autograph.len());
     }
 
@@ -173,16 +173,16 @@ mod tests {
         let autograph = Autograph {
             signatures: vec![
                 AutographSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     message: "test".to_string(),
                 },
                 AutographSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     message: "test2".to_string(),
                 },
             ],
         };
-        let serialized = autograph.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&autograph).unwrap();
         assert_eq!(serialized.len(), autograph.len());
     }
 }

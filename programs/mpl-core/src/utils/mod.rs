@@ -16,18 +16,14 @@ use crate::{
         AssetV1, Authority, CollectionV1, CoreAsset, DataBlob, Key, SolanaAccount, UpdateAuthority,
     },
 };
-use mpl_utils::assert_signer;
 use num_traits::FromPrimitive;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, program_error::ProgramError,
-    pubkey::Pubkey,
-};
+use pinocchio::{error::ProgramError, hint::unlikely, AccountView, Address, ProgramResult};
 use std::collections::BTreeMap;
 
 /// Load the one byte key from the account data at the given offset.
-pub fn load_key(account: &AccountInfo, offset: usize) -> Result<Key, ProgramError> {
-    let key =
-        Key::from_u8((*account.data).borrow()[offset]).ok_or(MplCoreError::DeserializationError)?;
+pub fn load_key(account: &AccountView, offset: usize) -> Result<Key, ProgramError> {
+    let key = Key::from_u8(account.try_borrow().unwrap()[offset])
+        .ok_or(MplCoreError::DeserializationError)?;
 
     Ok(key)
 }
@@ -35,23 +31,23 @@ pub fn load_key(account: &AccountInfo, offset: usize) -> Result<Key, ProgramErro
 /// Assert that the account info address is in the same as the authority.
 pub fn assert_authority<T: CoreAsset>(
     asset: &T,
-    authority_info: &AccountInfo,
+    authority_view: &AccountView,
     authority: &Authority,
 ) -> ProgramResult {
     match authority {
         Authority::None => (),
         Authority::Owner => {
-            if asset.owner() == authority_info.key {
+            if asset.owner() == authority_view.address() {
                 return Ok(());
             }
         }
         Authority::UpdateAuthority => {
-            if asset.update_authority().key() == *authority_info.key {
+            if asset.update_authority().key() == *authority_view.address() {
                 return Ok(());
             }
         }
         Authority::Address { address } => {
-            if authority_info.key == address {
+            if authority_view.address() == address {
                 return Ok(());
             }
         }
@@ -63,18 +59,18 @@ pub fn assert_authority<T: CoreAsset>(
 /// Assert that the account info address is the same as the authority.
 pub fn assert_collection_authority(
     collection: &CollectionV1,
-    authority_info: &AccountInfo,
+    authority_view: &AccountView,
     authority: &Authority,
 ) -> ProgramResult {
     match authority {
         Authority::None | Authority::Owner => (),
         Authority::UpdateAuthority => {
-            if &collection.update_authority == authority_info.key {
+            if &collection.update_authority == authority_view.address() {
                 return Ok(());
             }
         }
         Authority::Address { address } => {
-            if authority_info.key == address {
+            if authority_view.address() == address {
                 return Ok(());
             }
         }
@@ -85,7 +81,7 @@ pub fn assert_collection_authority(
 
 /// Fetch the core data from the account; asset, plugin header (if present), and plugin registry (if present).
 pub fn fetch_core_data<T: DataBlob + SolanaAccount>(
-    account: &AccountInfo,
+    account: &AccountView,
 ) -> Result<(T, Option<PluginHeaderV1>, Option<PluginRegistryV1>), ProgramError> {
     let asset = T::load(account, 0)?;
 
@@ -103,11 +99,11 @@ pub fn fetch_core_data<T: DataBlob + SolanaAccount>(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 /// Validate asset permissions using lifecycle validations for asset, collection, and plugins.
 pub(crate) fn validate_asset_permissions<'a>(
-    accounts: &'a [AccountInfo<'a>],
-    authority_info: &'a AccountInfo<'a>,
-    asset: &'a AccountInfo<'a>,
-    collection: Option<&'a AccountInfo<'a>>,
-    new_owner: Option<&'a AccountInfo<'a>>,
+    accounts: &'a [AccountView],
+    authority_view: &'a AccountView,
+    asset: &'a AccountView,
+    collection: Option<&'a AccountView>,
+    new_owner: Option<&'a AccountView>,
     new_authority: Option<&UpdateAuthority>,
     new_plugin: Option<&Plugin>,
     new_plugin_authority: Option<&Authority>,
@@ -118,13 +114,13 @@ pub(crate) fn validate_asset_permissions<'a>(
     plugin_check_fp: fn(&PluginType) -> CheckResult,
     asset_validate_fp: fn(
         &AssetV1,
-        &AccountInfo,
+        &AccountView,
         Option<&Plugin>,
         Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError>,
     collection_validate_fp: fn(
         &CollectionV1,
-        &AccountInfo,
+        &AccountView,
         Option<&Plugin>,
         Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError>,
@@ -148,14 +144,16 @@ pub(crate) fn validate_asset_permissions<'a>(
 
     let (deserialized_asset, plugin_header, plugin_registry) = fetch_core_data::<AssetV1>(asset)?;
     let resolved_authorities =
-        resolve_pubkey_to_authorities(authority_info, collection, &deserialized_asset)?;
+        resolve_pubkey_to_authorities(authority_view, collection, &deserialized_asset)?;
 
     // If the asset is part of a collection, the collection must be passed in and it must be correct.
     if let UpdateAuthority::Collection(collection_address) = deserialized_asset.update_authority {
-        if collection.is_none() {
+        if let Some(collection) = collection {
+            if collection.address() != &collection_address {
+                return Err(MplCoreError::InvalidCollection.into());
+            }
+        } else {
             return Err(MplCoreError::MissingCollection.into());
-        } else if collection.unwrap().key != &collection_address {
-            return Err(MplCoreError::InvalidCollection.into());
         }
     } else if collection.is_some() {
         return Err(MplCoreError::InvalidCollection.into());
@@ -176,15 +174,15 @@ pub(crate) fn validate_asset_permissions<'a>(
     };
 
     // Check the collection plugins first.
-    if let Some(collection_info) = collection {
-        let (_, _, registry) = fetch_core_data::<CollectionV1>(collection_info)?;
+    if let Some(collection_view) = collection {
+        let (_, _, registry) = fetch_core_data::<CollectionV1>(collection_view)?;
 
         if let Some(r) = registry {
             r.check_registry(Key::CollectionV1, plugin_check_fp, &mut checks);
 
             if let Some(lifecycle_event) = &hookable_lifecycle_event {
                 r.check_adapter_registry(
-                    collection_info,
+                    collection_view,
                     Key::CollectionV1,
                     lifecycle_event,
                     &mut external_checks,
@@ -213,7 +211,7 @@ pub(crate) fn validate_asset_permissions<'a>(
     if asset_check != CheckResult::None {
         match asset_validate_fp(
             &deserialized_asset,
-            authority_info,
+            authority_view,
             new_plugin,
             new_external_plugin_adapter,
         )? {
@@ -229,7 +227,7 @@ pub(crate) fn validate_asset_permissions<'a>(
     if collection_check != CheckResult::None {
         match collection_validate_fp(
             &CollectionV1::load(collection.ok_or(MplCoreError::MissingCollection)?, 0)?,
-            authority_info,
+            authority_view,
             new_plugin,
             new_external_plugin_adapter,
         )? {
@@ -246,7 +244,7 @@ pub(crate) fn validate_asset_permissions<'a>(
         Key::CollectionV1,
         accounts,
         &checks,
-        authority_info,
+        authority_view,
         new_owner,
         new_authority,
         None,
@@ -271,7 +269,7 @@ pub(crate) fn validate_asset_permissions<'a>(
         Key::AssetV1,
         accounts,
         &checks,
-        authority_info,
+        authority_view,
         new_owner,
         new_authority,
         None,
@@ -297,7 +295,7 @@ pub(crate) fn validate_asset_permissions<'a>(
             Key::CollectionV1,
             accounts,
             &external_checks,
-            authority_info,
+            authority_view,
             new_owner,
             new_authority,
             None,
@@ -321,7 +319,7 @@ pub(crate) fn validate_asset_permissions<'a>(
             Key::AssetV1,
             accounts,
             &external_checks,
-            authority_info,
+            authority_view,
             new_owner,
             new_authority,
             None,
@@ -354,10 +352,10 @@ pub(crate) fn validate_asset_permissions<'a>(
 /// Validate collection permissions using lifecycle validations for collection and plugins.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn validate_collection_permissions<'a>(
-    accounts: &'a [AccountInfo<'a>],
-    authority_info: &'a AccountInfo<'a>,
-    collection: &'a AccountInfo<'a>,
-    new_authority: Option<&Pubkey>,
+    accounts: &'a [AccountView],
+    authority_view: &'a AccountView,
+    collection: &'a AccountView,
+    new_authority: Option<&Address>,
     new_plugin: Option<&Plugin>,
     new_plugin_authority: Option<&Authority>,
     new_external_plugin_adapter: Option<&ExternalPluginAdapter>,
@@ -366,7 +364,7 @@ pub(crate) fn validate_collection_permissions<'a>(
     plugin_check_fp: fn(&PluginType) -> CheckResult,
     collection_validate_fp: fn(
         &CollectionV1,
-        &AccountInfo,
+        &AccountView,
         Option<&Plugin>,
         Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError>,
@@ -398,7 +396,7 @@ pub(crate) fn validate_collection_permissions<'a>(
     let (deserialized_collection, plugin_header, plugin_registry) =
         fetch_core_data::<CollectionV1>(collection)?;
     let resolved_authorities =
-        resolve_pubkey_to_authorities_collection(authority_info, collection)?;
+        resolve_pubkey_to_authorities_collection(authority_view, collection)?;
     let mut checks: BTreeMap<PluginType, (Key, CheckResult, RegistryRecord)> = BTreeMap::new();
     let mut external_checks: BTreeMap<
         ExternalPluginAdapterKey,
@@ -433,7 +431,7 @@ pub(crate) fn validate_collection_permissions<'a>(
         let result = match core_check.0 {
             Key::CollectionV1 => collection_validate_fp(
                 &deserialized_collection,
-                authority_info,
+                authority_view,
                 new_plugin,
                 new_external_plugin_adapter,
             )?,
@@ -453,7 +451,7 @@ pub(crate) fn validate_collection_permissions<'a>(
         Key::CollectionV1,
         accounts,
         &checks,
-        authority_info,
+        authority_view,
         None,
         None,
         new_authority,
@@ -479,7 +477,7 @@ pub(crate) fn validate_collection_permissions<'a>(
             Key::CollectionV1,
             accounts,
             &external_checks,
-            authority_info,
+            authority_view,
             None,
             None,
             new_authority,
@@ -508,25 +506,25 @@ pub(crate) fn validate_collection_permissions<'a>(
 }
 
 pub(crate) fn resolve_pubkey_to_authorities(
-    authority_info: &AccountInfo,
-    maybe_collection_info: Option<&AccountInfo>,
+    authority_view: &AccountView,
+    maybe_collection_view: Option<&AccountView>,
     asset: &AssetV1,
 ) -> Result<Vec<Authority>, ProgramError> {
     let mut authorities = Vec::with_capacity(3);
-    if authority_info.key == &asset.owner {
+    if authority_view.address() == &asset.owner {
         authorities.push(Authority::Owner);
     }
 
-    if asset.update_authority == UpdateAuthority::Address(*authority_info.key) {
+    if asset.update_authority == UpdateAuthority::Address(*authority_view.address()) {
         authorities.push(Authority::UpdateAuthority);
     } else if let UpdateAuthority::Collection(collection_address) = asset.update_authority {
-        match maybe_collection_info {
-            Some(collection_info) => {
-                if collection_info.key != &collection_address {
+        match maybe_collection_view {
+            Some(collection_view) => {
+                if collection_view.address() != &collection_address {
                     return Err(MplCoreError::InvalidCollection.into());
                 }
-                let collection: CollectionV1 = CollectionV1::load(collection_info, 0)?;
-                if authority_info.key == &collection.update_authority {
+                let collection: CollectionV1 = CollectionV1::load(collection_view, 0)?;
+                if authority_view.address() == &collection.update_authority {
                     authorities.push(Authority::UpdateAuthority);
                 }
             }
@@ -535,28 +533,28 @@ pub(crate) fn resolve_pubkey_to_authorities(
     }
 
     authorities.push(Authority::Address {
-        address: *authority_info.key,
+        address: *authority_view.address(),
     });
 
     Ok(authorities)
 }
 
 pub(crate) fn resolve_pubkey_to_authorities_collection(
-    authority_info: &AccountInfo,
-    collection_info: &AccountInfo,
+    authority_view: &AccountView,
+    collection_view: &AccountView,
 ) -> Result<Vec<Authority>, ProgramError> {
-    let collection: CollectionV1 = CollectionV1::load(collection_info, 0)?;
+    let collection: CollectionV1 = CollectionV1::load(collection_view, 0)?;
     let mut authorities = Vec::with_capacity(3);
-    if authority_info.key == collection.owner() {
+    if authority_view.address() == collection.owner() {
         authorities.push(Authority::Owner);
     }
 
-    if authority_info.key == &collection.update_authority {
+    if authority_view.address() == &collection.update_authority {
         authorities.push(Authority::UpdateAuthority)
     }
 
     authorities.push(Authority::Address {
-        address: *authority_info.key,
+        address: *authority_view.address(),
     });
 
     Ok(authorities)
@@ -564,14 +562,32 @@ pub(crate) fn resolve_pubkey_to_authorities_collection(
 
 /// Resolves the authority for the transaction for an optional authority pattern.
 pub(crate) fn resolve_authority<'a>(
-    payer: &'a AccountInfo<'a>,
-    authority: Option<&'a AccountInfo<'a>>,
-) -> Result<&'a AccountInfo<'a>, ProgramError> {
+    payer: &'a AccountView,
+    authority: Option<&'a AccountView>,
+) -> Result<&'a AccountView, ProgramError> {
     match authority {
         Some(authority) => {
             assert_signer(authority)?;
             Ok(authority)
         }
         None => Ok(payer),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn assert_signer(account_view: &AccountView) -> ProgramResult {
+    if unlikely(!account_view.is_signer()) {
+        Err(ProgramError::MissingRequiredSignature)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline(always)]
+pub(crate) fn to_optional_account(account_view: &AccountView) -> Option<&AccountView> {
+    if account_view.address() == &crate::ID {
+        None
+    } else {
+        Some(account_view)
     }
 }

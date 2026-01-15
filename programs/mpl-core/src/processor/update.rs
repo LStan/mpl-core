@@ -1,23 +1,19 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_memory::sol_memmove,
-};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
+use solana_program_memory::sol_memmove;
 use std::collections::HashSet;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        Context, UpdateCollectionV1Accounts, UpdateV1Accounts, UpdateV2Accounts,
-    },
     plugins::{
         fetch_plugin, list_plugins, ExternalPluginAdapter, HookableLifecycleEvent, Plugin,
         PluginHeaderV1, PluginRegistryV1, PluginType, UpdateDelegate, PERMANENT_DELEGATES,
     },
     state::{AssetV1, CollectionV1, DataBlob, Key, SolanaAccount, UpdateAuthority},
     utils::{
-        assert_collection_authority, load_key, resize_or_reallocate_account, resolve_authority,
-        validate_asset_permissions, validate_collection_permissions,
+        assert_collection_authority, assert_signer, load_key, resize_or_reallocate_account,
+        resolve_authority, to_optional_account, validate_asset_permissions,
+        validate_collection_permissions,
     },
 };
 
@@ -52,66 +48,96 @@ enum InstructionVersion {
     V2,
 }
 
-pub(crate) fn update_v1<'a>(accounts: &'a [AccountInfo<'a>], args: UpdateV1Args) -> ProgramResult {
-    let ctx = UpdateV1Accounts::context(accounts)?;
-    let v2_accounts = UpdateV2Accounts {
-        asset: ctx.accounts.asset,
-        collection: ctx.accounts.collection,
-        payer: ctx.accounts.payer,
-        authority: ctx.accounts.authority,
-        new_collection: None,
-        system_program: ctx.accounts.system_program,
-        log_wrapper: ctx.accounts.log_wrapper,
+pub(crate) fn update_v1(accounts: &[AccountView], args: UpdateV1Args) -> ProgramResult {
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
     };
 
-    let v2_ctx = Context {
-        accounts: v2_accounts,
-        remaining_accounts: ctx.remaining_accounts,
-    };
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
+
+    let new_collection_view = None;
 
     update(
-        v2_ctx,
+        asset_view,
+        collection_view,
+        payer_view,
+        authority_view,
+        new_collection_view,
+        system_program,
+        log_wrapper,
         accounts,
         UpdateV2Args::from(args),
         InstructionVersion::V1,
     )
 }
 
-pub(crate) fn update_v2<'a>(accounts: &'a [AccountInfo<'a>], args: UpdateV2Args) -> ProgramResult {
-    let ctx = UpdateV2Accounts::context(accounts)?;
-    update(ctx, accounts, args, InstructionVersion::V2)
+pub(crate) fn update_v2(accounts: &[AccountView], args: UpdateV2Args) -> ProgramResult {
+    let [asset_view, collection_view, payer_view, authority_view, new_collection_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let new_collection_view = to_optional_account(new_collection_view);
+    let log_wrapper = to_optional_account(log_wrapper);
+
+    update(
+        asset_view,
+        collection_view,
+        payer_view,
+        authority_view,
+        new_collection_view,
+        system_program,
+        log_wrapper,
+        accounts,
+        args,
+        InstructionVersion::V2,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update<'a>(
-    ctx: Context<UpdateV2Accounts<'a>>,
-    accounts: &'a [AccountInfo<'a>],
+    asset_view: &'a AccountView,
+    collection_view: Option<&'a AccountView>,
+    payer_view: &'a AccountView,
+    authority_view: Option<&'a AccountView>,
+    new_collection_view: Option<&'a AccountView>,
+    system_program: &'a AccountView,
+    log_wrapper: Option<&'a AccountView>,
+    accounts: &'a [AccountView],
     args: UpdateV2Args,
     ix_version: InstructionVersion,
 ) -> ProgramResult {
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Update for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Update for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
     let (mut asset, plugin_header, plugin_registry) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         args.new_update_authority.as_ref(),
         None,
@@ -129,7 +155,7 @@ fn update<'a>(
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
     let asset_size = asset.len() as isize;
 
@@ -143,14 +169,14 @@ fn update<'a>(
                 InstructionVersion::V1 => {
                     // Removing from or changing collection requires collection size to be updated
                     // and is not supported by `UpdateV1`.
-                    msg!("Error: Use UpdateV2 to remove asset from or change collection");
+                    solana_program_log::log(
+                        "Error: Use UpdateV2 to remove asset from or change collection",
+                    );
                     return Err(MplCoreError::NotAvailable.into());
                 }
                 InstructionVersion::V2 => {
-                    let existing_collection_account = ctx
-                        .accounts
-                        .collection
-                        .ok_or(MplCoreError::MissingCollection)?;
+                    let existing_collection_account =
+                        collection_view.ok_or(MplCoreError::MissingCollection)?;
 
                     let mut existing_collection =
                         CollectionV1::load(existing_collection_account, 0)?;
@@ -169,18 +195,16 @@ fn update<'a>(
         if let UpdateAuthority::Collection(new_collection_address) = new_update_authority {
             match ix_version {
                 InstructionVersion::V1 => {
-                    msg!("Error: Use UpdateV2 to add asset to a new collection");
+                    solana_program_log::log("Error: Use UpdateV2 to add asset to a new collection");
                     return Err(MplCoreError::NotAvailable.into());
                 }
                 InstructionVersion::V2 => {
                     // Make sure the account was provided.
-                    let new_collection_account = ctx
-                        .accounts
-                        .new_collection
-                        .ok_or(MplCoreError::MissingCollection)?;
+                    let new_collection_account =
+                        new_collection_view.ok_or(MplCoreError::MissingCollection)?;
 
                     // Make sure account matches what was provided in the args.
-                    if new_collection_account.key != &new_collection_address {
+                    if new_collection_account.address() != &new_collection_address {
                         return Err(MplCoreError::InvalidCollection.into());
                     }
 
@@ -222,16 +246,16 @@ fn update<'a>(
                             &plugin_authority,
                         )
                         .is_err()
-                            && authority.key != &new_collection.update_authority)
-                            && !plugin.additional_delegates.contains(authority.key)
+                            && authority.address() != &new_collection.update_authority)
+                            && !plugin.additional_delegates.contains(authority.address())
                         {
-                            solana_program::msg!("UA: Rejected");
+                            solana_program_log::log("UA: Rejected");
                             return Err(MplCoreError::InvalidAuthority.into());
                         }
-                    } else if authority.key != &new_collection.update_authority
-                        && !plugin.additional_delegates.contains(authority.key)
+                    } else if authority.address() != &new_collection.update_authority
+                        && !plugin.additional_delegates.contains(authority.address())
                     {
-                        solana_program::msg!("UA: Rejected");
+                        solana_program_log::log("UA: Rejected");
                         return Err(MplCoreError::InvalidAuthority.into());
                     }
 
@@ -258,9 +282,8 @@ fn update<'a>(
             &plugin_header,
             &plugin_registry,
             asset_size,
-            ctx.accounts.asset,
-            ctx.accounts.payer,
-            ctx.accounts.system_program,
+            asset_view,
+            payer_view,
         )?;
     }
 
@@ -274,23 +297,31 @@ pub(crate) struct UpdateCollectionV1Args {
     pub new_uri: Option<String>,
 }
 
-pub(crate) fn update_collection<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn update_collection(
+    accounts: &[AccountView],
     args: UpdateCollectionV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = UpdateCollectionV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, new_update_authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let new_update_authority_view = to_optional_account(new_update_authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
@@ -298,8 +329,8 @@ pub(crate) fn update_collection<'a>(
     let (mut collection, plugin_header, plugin_registry) = validate_collection_permissions(
         accounts,
         authority,
-        ctx.accounts.collection,
-        ctx.accounts.new_update_authority.map(|a| a.key),
+        collection_view,
+        new_update_authority_view.map(|a| a.address()),
         None,
         None,
         None,
@@ -315,8 +346,8 @@ pub(crate) fn update_collection<'a>(
     let collection_size = collection.len() as isize;
 
     let mut dirty = false;
-    if let Some(new_update_authority) = ctx.accounts.new_update_authority {
-        collection.update_authority = *new_update_authority.key;
+    if let Some(new_update_authority) = new_update_authority_view {
+        collection.update_authority = *new_update_authority.address();
         dirty = true;
     }
     if let Some(new_name) = &args.new_name {
@@ -333,23 +364,21 @@ pub(crate) fn update_collection<'a>(
             &plugin_header,
             &plugin_registry,
             collection_size,
-            ctx.accounts.collection,
-            ctx.accounts.payer,
-            ctx.accounts.system_program,
+            collection_view,
+            payer_view,
         )?;
     }
 
     Ok(())
 }
 
-fn process_update<'a, T: DataBlob + SolanaAccount>(
+fn process_update<T: DataBlob + SolanaAccount>(
     core: T,
     plugin_header: &Option<PluginHeaderV1>,
     plugin_registry: &Option<PluginRegistryV1>,
     core_size: isize,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     if let (Some(mut plugin_header), Some(mut plugin_registry)) =
         (plugin_header.clone(), plugin_registry.clone())
@@ -383,14 +412,14 @@ fn process_update<'a, T: DataBlob + SolanaAccount>(
             .checked_add(size_diff)
             .ok_or(MplCoreError::NumericalOverflow)?;
 
-        resize_or_reallocate_account(account, payer, system_program, new_size as usize)?;
+        resize_or_reallocate_account(account, payer, new_size as usize)?;
 
         // SAFETY: `borrow_mut` will always return a valid pointer.
         // new_plugin_offset is derived from plugin_offset and size_diff using
         // checked arithmetic, so it will always be less than or equal to account.data_len().
         // This will fail and revert state if there is a memory violation.
         unsafe {
-            let base = account.data.borrow_mut().as_mut_ptr();
+            let base = account.try_borrow_mut().unwrap().as_mut_ptr();
             sol_memmove(
                 base.add(new_plugin_offset as usize),
                 base.add(plugin_offset as usize),
@@ -405,7 +434,7 @@ fn process_update<'a, T: DataBlob + SolanaAccount>(
 
         plugin_registry.save(account, new_registry_offset as usize)?;
     } else {
-        resize_or_reallocate_account(account, payer, system_program, core.len())?;
+        resize_or_reallocate_account(account, payer, core.len())?;
     }
 
     core.save(account, 0)?;

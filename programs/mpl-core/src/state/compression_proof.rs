@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::pubkey::Pubkey;
+use pinocchio::Address;
 
 use crate::state::{AssetV1, HashablePluginSchema, UpdateAuthority, Wrappable};
 
@@ -8,7 +8,7 @@ use crate::state::{AssetV1, HashablePluginSchema, UpdateAuthority, Wrappable};
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq, Debug, Clone)]
 pub struct CompressionProof {
     /// The owner of the asset.
-    pub owner: Pubkey, //32
+    pub owner: Address, //32
     /// The update authority of the asset.
     pub update_authority: UpdateAuthority, //33
     /// The name of the asset.

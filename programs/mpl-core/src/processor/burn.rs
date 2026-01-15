@@ -1,15 +1,14 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg};
+
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{BurnCollectionV1Accounts, BurnV1Accounts},
     plugins::{ExternalPluginAdapter, HookableLifecycleEvent, Plugin, PluginType},
     state::{AssetV1, CollectionV1, CompressionProof, Key, SolanaAccount, Wrappable},
     utils::{
-        close_program_account, load_key, rebuild_account_state_from_proof_data, resolve_authority,
-        validate_asset_permissions, verify_proof,
+        assert_signer, close_program_account, load_key, rebuild_account_state_from_proof_data,
+        resolve_authority, to_optional_account, validate_asset_permissions, verify_proof,
     },
 };
 
@@ -18,53 +17,54 @@ pub(crate) struct BurnV1Args {
     compression_proof: Option<CompressionProof>,
 }
 
-pub(crate) fn burn<'a>(accounts: &'a [AccountInfo<'a>], args: BurnV1Args) -> ProgramResult {
+pub(crate) fn burn(accounts: &[AccountView], args: BurnV1Args) -> ProgramResult {
     // Accounts.
-    let ctx = BurnV1Accounts::context(accounts)?;
-    let collection = if let Some(collection) = ctx.accounts.collection {
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let system_program = to_optional_account(system_program);
+    let log_wrapper = to_optional_account(log_wrapper);
+
+    let collection = if let Some(collection) = collection_view {
         Some(CollectionV1::load(collection, 0)?)
     } else {
         None
     };
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if let Some(system_program) = ctx.accounts.system_program {
-        if system_program.key != &solana_program::system_program::ID {
+    if let Some(system_program) = system_program {
+        if system_program.address() != &pinocchio_system::ID {
             return Err(MplCoreError::InvalidSystemProgram.into());
         }
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    match load_key(ctx.accounts.asset, 0)? {
+    match load_key(asset_view, 0)? {
         Key::HashedAssetV1 => {
             let mut compression_proof = args
                 .compression_proof
                 .ok_or(MplCoreError::MissingCompressionProof)?;
 
-            let system_program = ctx
-                .accounts
-                .system_program
-                .ok_or(MplCoreError::MissingSystemProgram)?;
+            let _system_program = system_program.ok_or(MplCoreError::MissingSystemProgram)?;
 
             // Verify the proof and rebuild Asset struct in account space.
-            let (asset, plugins) = verify_proof(ctx.accounts.asset, &compression_proof)?;
+            let (asset, plugins) = verify_proof(asset_view, &compression_proof)?;
 
             // Use the data from the compression proof to rebuild the account.  Only needed for validation.
-            rebuild_account_state_from_proof_data(
-                asset,
-                plugins,
-                ctx.accounts.asset,
-                ctx.accounts.payer,
-                system_program,
-            )?;
+            rebuild_account_state_from_proof_data(asset, plugins, asset_view, payer_view)?;
 
             // Increment sequence number for the spl-noop event.  Note we don't care about the
             // sequence number in account state because we are closing the account later in this
@@ -75,7 +75,7 @@ pub(crate) fn burn<'a>(accounts: &'a [AccountInfo<'a>], args: BurnV1Args) -> Pro
             compression_proof.wrap()?;
 
             // TODO Enable compressed burn.
-            msg!("Error: Burning compressed is currently not available");
+            solana_program_log::log("Error: Burning compressed is currently not available");
             return Err(MplCoreError::NotAvailable.into());
         }
         Key::AssetV1 => (),
@@ -86,8 +86,8 @@ pub(crate) fn burn<'a>(accounts: &'a [AccountInfo<'a>], args: BurnV1Args) -> Pro
     let _ = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         None,
@@ -104,10 +104,10 @@ pub(crate) fn burn<'a>(accounts: &'a [AccountInfo<'a>], args: BurnV1Args) -> Pro
         Some(HookableLifecycleEvent::Burn),
     )?;
 
-    process_burn(ctx.accounts.asset, ctx.accounts.payer)?;
+    process_burn(asset_view, payer_view)?;
     if let Some(mut collection) = collection {
         collection.decrement_size()?;
-        collection.save(ctx.accounts.collection.unwrap(), 0)?;
+        collection.save(collection_view.unwrap(), 0)?;
     };
     Ok(())
 }
@@ -117,36 +117,43 @@ pub(crate) struct BurnCollectionV1Args {
     compression_proof: Option<CompressionProof>,
 }
 
-pub(crate) fn burn_collection<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn burn_collection(
+    accounts: &[AccountView],
     _args: BurnCollectionV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = BurnCollectionV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    let collection = CollectionV1::load(ctx.accounts.collection, 0)?;
+    let collection = CollectionV1::load(collection_view, 0)?;
     if collection.current_size > 0 {
         return Err(MplCoreError::CollectionMustBeEmpty.into());
     }
 
     // If the update authority is the one burning the collection, and the collection is empty, then it can be burned.
-    if authority.key != &collection.update_authority {
+    if authority.address() != &collection.update_authority {
         return Err(MplCoreError::InvalidAuthority.into());
     }
 
-    process_burn(ctx.accounts.collection, ctx.accounts.payer)
+    process_burn(collection_view, payer_view)
 }
 
-fn process_burn<'a>(core_info: &AccountInfo<'a>, authority: &AccountInfo<'a>) -> ProgramResult {
-    close_program_account(core_info, authority)
+fn process_burn(core_view: &AccountView, authority: &AccountView) -> ProgramResult {
+    close_program_account(core_view, authority)
 }

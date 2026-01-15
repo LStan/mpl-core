@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::{
     error::MplCoreError,
@@ -19,7 +19,7 @@ use crate::plugins::{
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq)]
 pub struct UpdateDelegate {
     /// Additional update delegates.  Not currently available to be used.
-    pub additional_delegates: Vec<Pubkey>, // 4 + len * 32
+    pub additional_delegates: Vec<Address>, // 4 + len * 32
 }
 
 impl UpdateDelegate {
@@ -56,7 +56,10 @@ impl PluginValidation for UpdateDelegate {
             }
         }
 
-        if self.additional_delegates.contains(ctx.authority_info.key) {
+        if self
+            .additional_delegates
+            .contains(ctx.authority_view.address())
+        {
             return approve!();
         }
 
@@ -73,7 +76,9 @@ impl PluginValidation for UpdateDelegate {
                     .resolved_authorities
                     .unwrap()
                     .contains(ctx.self_authority))
-                || self.additional_delegates.contains(ctx.authority_info.key))
+                || self
+                    .additional_delegates
+                    .contains(ctx.authority_view.address()))
                 && new_plugin.manager() == Authority::UpdateAuthority
             {
                 approve!()
@@ -95,7 +100,9 @@ impl PluginValidation for UpdateDelegate {
                     .resolved_authorities
                     .unwrap()
                     .contains(ctx.self_authority))
-                || self.additional_delegates.contains(ctx.authority_info.key))
+                || self
+                    .additional_delegates
+                    .contains(ctx.authority_view.address()))
                 && plugin_to_remove.manager() == Authority::UpdateAuthority
             {
                 approve!()
@@ -121,13 +128,13 @@ impl PluginValidation for UpdateDelegate {
             .unwrap()
             .contains(ctx.self_authority))
             // Or the authority is one of the additional delegates.
-            || self.additional_delegates.contains(ctx.authority_info.key))
+            || self.additional_delegates.contains(ctx.authority_view.address()))
             // And it's an authority-managed plugin.
             && plugin.manager() == Authority::UpdateAuthority
             // And the plugin is not an UpdateDelegate plugin, because we cannot change the authority of the UpdateDelegate plugin.
             && PluginType::from(plugin) != PluginType::UpdateDelegate
         {
-            solana_program::msg!("UpdateDelegate: Approved");
+            solana_program_log::log("UpdateDelegate: Approved");
             Ok(ValidationResult::Approved)
         } else {
             Ok(ValidationResult::Pass)
@@ -148,7 +155,7 @@ impl PluginValidation for UpdateDelegate {
             .unwrap()
             .contains(ctx.self_authority))
             // Or the authority is one of the additional delegates.
-            || (self.additional_delegates.contains(ctx.authority_info.key) && PluginType::from(plugin) != PluginType::UpdateDelegate)
+            || (self.additional_delegates.contains(ctx.authority_view.address()) && PluginType::from(plugin) != PluginType::UpdateDelegate)
             // And it's an authority-managed plugin.
             && plugin.manager() == Authority::UpdateAuthority
         {
@@ -167,7 +174,9 @@ impl PluginValidation for UpdateDelegate {
                 .resolved_authorities
                 .unwrap()
                 .contains(ctx.self_authority))
-            || self.additional_delegates.contains(ctx.authority_info.key)
+            || self
+                .additional_delegates
+                .contains(ctx.authority_view.address())
         {
             // The rules are:
             // - Collection UpdateDelegates should be able to add and remove assets from the collection
@@ -175,16 +184,16 @@ impl PluginValidation for UpdateDelegate {
             // so:
 
             // If there is an asset
-            if ctx.asset_info.is_some()
+            if ctx.asset_view.is_some()
             // And it's part of a collection
-                && ctx.collection_info.is_some()
+                && ctx.collection_view.is_some()
                 // And it's being removed from the collection.
                 && ctx.new_asset_authority.is_some()
                 && ctx.new_asset_authority.unwrap()
-                    != &UpdateAuthority::Collection(*ctx.collection_info.unwrap().key)
+                    != &UpdateAuthority::Collection(*ctx.collection_view.unwrap().address())
                     // And the UpdateDelegate plugin is on the Asset, not the collection.
                 && fetch_wrapped_plugin::<AssetV1>(
-                    ctx.asset_info.unwrap(),
+                    ctx.asset_view.unwrap(),
                     None,
                     PluginType::UpdateDelegate,
                 )
@@ -213,13 +222,16 @@ impl PluginValidation for UpdateDelegate {
                 .resolved_authorities
                 .unwrap()
                 .contains(ctx.self_authority))
-            || self.additional_delegates.contains(ctx.authority_info.key)
+            || self
+                .additional_delegates
+                .contains(ctx.authority_view.address())
         {
             if let Plugin::UpdateDelegate(update_delegate) = plugin {
                 let existing: BTreeSet<_> = self.additional_delegates.iter().collect();
                 let new: BTreeSet<_> = update_delegate.additional_delegates.iter().collect();
 
-                if existing.difference(&new).collect::<Vec<_>>() == vec![&ctx.authority_info.key]
+                if existing.difference(&new).collect::<Vec<_>>()
+                    == vec![&ctx.authority_view.address()]
                     && new.difference(&existing).collect::<Vec<_>>().is_empty()
                 {
                     return approve!();
@@ -243,7 +255,7 @@ mod tests {
     #[test]
     fn test_update_delegate_default_len() {
         let update_delegate = UpdateDelegate::default();
-        let serialized = update_delegate.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&update_delegate).unwrap();
         assert_eq!(serialized.len(), update_delegate.len());
     }
 
@@ -251,14 +263,14 @@ mod tests {
     fn test_update_delegate_len() {
         let update_delegates = vec![
             UpdateDelegate {
-                additional_delegates: vec![Pubkey::default()],
+                additional_delegates: vec![Address::default()],
             },
             UpdateDelegate {
-                additional_delegates: vec![Pubkey::default(), Pubkey::default()],
+                additional_delegates: vec![Address::default(), Address::default()],
             },
         ];
         for update_delegate in update_delegates {
-            let serialized = update_delegate.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&update_delegate).unwrap();
             assert_eq!(serialized.len(), update_delegate.len());
         }
     }

@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, HashSet};
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::error::MplCoreError;
 
-use crate::plugins::{
-    abstain, Plugin, PluginValidation, PluginValidationContext, ValidationResult,
+use crate::{
+    plugins::{abstain, Plugin, PluginValidation, PluginValidationContext, ValidationResult},
+    state::DataBlob,
 };
-use crate::state::DataBlob;
 
 /// The creator on an asset and whether or not they are verified.
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq, Hash)]
 pub struct VerifiedCreatorsSignature {
     /// The address of the creator.
-    pub address: Pubkey, // 32
+    pub address: Address, // 32
     /// Whether or not the creator is verified.
     pub verified: bool, // 1
 }
@@ -65,7 +65,7 @@ fn calculate_signature_changes(
             .signatures
             .iter()
             .map(|sig| (sig.address, sig))
-            .collect::<BTreeMap<Pubkey, &VerifiedCreatorsSignature>>()
+            .collect::<BTreeMap<Address, &VerifiedCreatorsSignature>>()
     });
 
     let new_signatures: HashSet<_> = new_verified_creators
@@ -76,7 +76,7 @@ fn calculate_signature_changes(
 
     if new_verified_creators.signatures.len() != new_signatures.len() {
         // Ensure there are no duplicate signatures
-        solana_program::msg!("Verified creators: Rejected");
+        solana_program_log::log("Verified creators: Rejected");
         return Err(MplCoreError::InvalidPluginSetting.into());
     }
 
@@ -113,14 +113,14 @@ fn calculate_signature_changes(
 fn validate_verified_creators_as_creator(
     new_verified_creators: &VerifiedCreators,
     verified_creators: &VerifiedCreators,
-    authority: &Pubkey,
+    authority: &Address,
 ) -> Result<ValidationResult, ProgramError> {
     // Track any changes in verification status
     let changes = calculate_signature_changes(new_verified_creators, Some(verified_creators))?;
 
     if !changes.added.is_empty() || !changes.removed.is_empty() {
         // creators cannot add new allowable signatures or remove existing ones
-        solana_program::msg!("Verified creators: Rejected");
+        solana_program_log::log("Verified creators: Rejected");
         return Err(MplCoreError::MissingSigner.into());
     }
 
@@ -128,7 +128,7 @@ fn validate_verified_creators_as_creator(
         let sig = &new_verified_creators.signatures[*change as usize];
         if &sig.address != authority {
             // creators may only change their own verified status
-            solana_program::msg!("Verified creators: Rejected");
+            solana_program_log::log("Verified creators: Rejected");
             return Err(MplCoreError::MissingSigner.into());
         }
     }
@@ -139,7 +139,7 @@ fn validate_verified_creators_as_creator(
 fn validate_verified_creators_as_plugin_authority(
     new_verified_creators: &VerifiedCreators,
     verified_creators: Option<&VerifiedCreators>,
-    authority: &Pubkey,
+    authority: &Address,
 ) -> Result<ValidationResult, ProgramError> {
     // The plugin auth is allowed to: add/remove unverified creators, add self and sign for self.
     // The plugin auth cannot remove or unverify any existing creators other than self.
@@ -150,7 +150,7 @@ fn validate_verified_creators_as_plugin_authority(
     for removal in changes.removed.iter() {
         let sig = &verified_creators.unwrap().signatures[*removal as usize];
         if sig.verified && &sig.address != authority {
-            solana_program::msg!("Verified creators: Rejected");
+            solana_program_log::log("Verified creators: Rejected");
             return Err(MplCoreError::InvalidPluginOperation.into());
         }
     }
@@ -158,7 +158,7 @@ fn validate_verified_creators_as_plugin_authority(
     for change in changes.changed.iter() {
         let sig = &new_verified_creators.signatures[*change as usize];
         if &sig.address != authority {
-            solana_program::msg!("Verified creators: Rejected");
+            solana_program_log::log("Verified creators: Rejected");
             return Err(MplCoreError::InvalidPluginOperation.into());
         }
     }
@@ -166,7 +166,7 @@ fn validate_verified_creators_as_plugin_authority(
     for addition in changes.added.iter() {
         let sig = &new_verified_creators.signatures[*addition as usize];
         if sig.verified && &sig.address != authority {
-            solana_program::msg!("Verified creators: Rejected");
+            solana_program_log::log("Verified creators: Rejected");
             return Err(MplCoreError::MissingSigner.into());
         }
     }
@@ -179,7 +179,7 @@ impl PluginValidation for VerifiedCreators {
         &self,
         ctx: &PluginValidationContext,
     ) -> Result<ValidationResult, ProgramError> {
-        validate_verified_creators_as_plugin_authority(self, None, ctx.authority_info.key)
+        validate_verified_creators_as_plugin_authority(self, None, ctx.authority_view.address())
     }
 
     fn validate_add_plugin(
@@ -188,7 +188,11 @@ impl PluginValidation for VerifiedCreators {
     ) -> Result<ValidationResult, ProgramError> {
         match ctx.target_plugin {
             Some(Plugin::VerifiedCreators(_verified_creators)) => {
-                validate_verified_creators_as_plugin_authority(self, None, ctx.authority_info.key)
+                validate_verified_creators_as_plugin_authority(
+                    self,
+                    None,
+                    ctx.authority_view.address(),
+                )
             }
             _ => abstain!(),
         }
@@ -207,14 +211,14 @@ impl PluginValidation for VerifiedCreators {
                     validate_verified_creators_as_plugin_authority(
                         verified_creators,
                         Some(self),
-                        ctx.authority_info.key,
+                        ctx.authority_view.address(),
                     )?;
                     Ok(ValidationResult::Approved)
                 } else {
                     validate_verified_creators_as_creator(
                         verified_creators,
                         self,
-                        ctx.authority_info.key,
+                        ctx.authority_view.address(),
                     )?;
                     Ok(ValidationResult::Approved)
                 }
@@ -231,17 +235,17 @@ mod tests {
     #[test]
     fn test_verified_creators_signature_len() {
         let verified_creators_signature = VerifiedCreatorsSignature {
-            address: Pubkey::default(),
+            address: Address::default(),
             verified: false,
         };
-        let serialized = verified_creators_signature.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&verified_creators_signature).unwrap();
         assert_eq!(serialized.len(), verified_creators_signature.len());
     }
 
     #[test]
     fn test_verified_creators_default_len() {
         let verified_creators = VerifiedCreators { signatures: vec![] };
-        let serialized = verified_creators.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&verified_creators).unwrap();
         assert_eq!(serialized.len(), verified_creators.len());
     }
 
@@ -250,16 +254,16 @@ mod tests {
         let verified_creators = VerifiedCreators {
             signatures: vec![
                 VerifiedCreatorsSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     verified: false,
                 },
                 VerifiedCreatorsSignature {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     verified: true,
                 },
             ],
         };
-        let serialized = verified_creators.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&verified_creators).unwrap();
         assert_eq!(serialized.len(), verified_creators.len());
     }
 }

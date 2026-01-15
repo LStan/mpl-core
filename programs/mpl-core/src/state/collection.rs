@@ -1,6 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use pinocchio::{error::ProgramError, AccountView, Address};
 use shank::ShankAccount;
-use solana_program::{account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey};
 
 use crate::{
     error::MplCoreError,
@@ -15,7 +15,7 @@ pub struct CollectionV1 {
     /// The account discriminator.
     pub key: Key, //1
     /// The update authority of the collection.
-    pub update_authority: Pubkey, //32
+    pub update_authority: Address, //32
     /// The name of the collection.
     pub name: String, //4
     /// The URI that links to what data to show for the collection.
@@ -37,7 +37,7 @@ impl CollectionV1 {
 
     /// Create a new collection.
     pub fn new(
-        update_authority: Pubkey,
+        update_authority: Address,
         name: String,
         uri: String,
         num_minted: u32,
@@ -131,11 +131,11 @@ impl CollectionV1 {
     /// Validate the create lifecycle event.
     pub fn validate_create(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _new_plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.update_authority {
+        if authority_view.address() == &self.update_authority {
             approve!()
         } else {
             abstain!()
@@ -145,7 +145,7 @@ impl CollectionV1 {
     /// Validate the add plugin lifecycle event.
     pub fn validate_add_plugin(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         new_plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -154,7 +154,7 @@ impl CollectionV1 {
             None => return Err(MplCoreError::InvalidPlugin.into()),
         };
 
-        if *authority_info.key == self.update_authority
+        if *authority_view.address() == self.update_authority
             && new_plugin.manager() == Authority::UpdateAuthority
         {
             approve!()
@@ -166,7 +166,7 @@ impl CollectionV1 {
     /// Validate the remove plugin lifecycle event.
     pub fn validate_remove_plugin(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin_to_remove: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -175,7 +175,7 @@ impl CollectionV1 {
             None => return Err(MplCoreError::InvalidPlugin.into()),
         };
 
-        if *authority_info.key == self.update_authority
+        if *authority_view.address() == self.update_authority
             && plugin_to_remove.manager() == Authority::UpdateAuthority
         {
             approve!()
@@ -187,7 +187,7 @@ impl CollectionV1 {
     /// Validate the update plugin lifecycle event.
     pub fn validate_update_plugin(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -197,7 +197,7 @@ impl CollectionV1 {
     /// Validate the approve plugin authority lifecycle event.
     pub fn validate_approve_plugin_authority(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -206,7 +206,7 @@ impl CollectionV1 {
             None => return Err(MplCoreError::InvalidPlugin.into()),
         };
 
-        if *authority_info.key == self.update_authority
+        if *authority_view.address() == self.update_authority
             && plugin.manager() == Authority::UpdateAuthority
         {
             approve!()
@@ -218,7 +218,7 @@ impl CollectionV1 {
     /// Validate the revoke plugin authority lifecycle event.
     pub fn validate_revoke_plugin_authority(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         plugin: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -227,7 +227,7 @@ impl CollectionV1 {
             None => return Err(MplCoreError::InvalidPlugin.into()),
         };
 
-        if *authority_info.key == self.update_authority
+        if *authority_view.address() == self.update_authority
             && plugin.manager() == Authority::UpdateAuthority
         {
             approve!()
@@ -239,7 +239,7 @@ impl CollectionV1 {
     /// Validate the transfer lifecycle event.
     pub fn validate_transfer(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -249,7 +249,7 @@ impl CollectionV1 {
     /// Validate the burn lifecycle event.
     pub fn validate_burn(
         &self,
-        _: &AccountInfo,
+        _: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -259,11 +259,11 @@ impl CollectionV1 {
     /// Validate the update lifecycle event.
     pub fn validate_update(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if authority_info.key == &self.update_authority {
+        if authority_view.address() == &self.update_authority {
             approve!()
         } else {
             abstain!()
@@ -273,7 +273,7 @@ impl CollectionV1 {
     /// Validate the compress lifecycle event.
     pub fn validate_compress(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -283,7 +283,7 @@ impl CollectionV1 {
     /// Validate the decompress lifecycle event.
     pub fn validate_decompress(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -293,7 +293,7 @@ impl CollectionV1 {
     /// Validate the execute lifecycle event.
     pub fn validate_execute(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -303,12 +303,12 @@ impl CollectionV1 {
     /// Validate the add external plugin adapter lifecycle event.
     pub fn validate_add_external_plugin_adapter(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _new_plugin: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
         // Approve if the update authority matches the authority.
-        if *authority_info.key == self.update_authority {
+        if *authority_view.address() == self.update_authority {
             approve!()
         } else {
             abstain!()
@@ -318,11 +318,11 @@ impl CollectionV1 {
     /// Validate the remove external plugin adapter lifecycle event.
     pub fn validate_remove_external_plugin_adapter(
         &self,
-        authority_info: &AccountInfo,
+        authority_view: &AccountView,
         _: Option<&Plugin>,
         _plugin_to_remove: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
-        if self.update_authority == *authority_info.key {
+        if self.update_authority == *authority_view.address() {
             approve!()
         } else {
             abstain!()
@@ -332,7 +332,7 @@ impl CollectionV1 {
     /// Validate the update external plugin adapter lifecycle event.
     pub fn validate_update_external_plugin_adapter(
         &self,
-        _authority_info: &AccountInfo,
+        _authority_view: &AccountView,
         _: Option<&Plugin>,
         _plugin: Option<&ExternalPluginAdapter>,
     ) -> Result<ValidationResult, ProgramError> {
@@ -387,7 +387,7 @@ impl CoreAsset for CollectionV1 {
         UpdateAuthority::Collection(self.update_authority)
     }
 
-    fn owner(&self) -> &Pubkey {
+    fn owner(&self) -> &Address {
         &self.update_authority
     }
 }
@@ -401,7 +401,7 @@ mod tests {
         let collections = vec![
             CollectionV1 {
                 key: Key::CollectionV1,
-                update_authority: Pubkey::default(),
+                update_authority: Address::default(),
                 name: "".to_string(),
                 uri: "".to_string(),
                 num_minted: 0,
@@ -409,7 +409,7 @@ mod tests {
             },
             CollectionV1 {
                 key: Key::CollectionV1,
-                update_authority: Pubkey::default(),
+                update_authority: Address::default(),
                 name: "test".to_string(),
                 uri: "test".to_string(),
                 num_minted: 1,
@@ -417,7 +417,7 @@ mod tests {
             },
         ];
         for collection in collections {
-            let serialized = collection.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&collection).unwrap();
             assert_eq!(serialized.len(), collection.len());
         }
     }

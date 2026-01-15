@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::pubkey::Pubkey;
+use pinocchio::Address;
 
 /// An enum representing the types of accounts that can update data on an asset.
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, Eq, PartialEq)]
@@ -7,16 +7,16 @@ pub enum UpdateAuthority {
     /// No update authority, used for immutability.
     None,
     /// A standard address or PDA.
-    Address(Pubkey),
+    Address(Address),
     /// Authority delegated to a collection.
-    Collection(Pubkey),
+    Collection(Address),
 }
 
 impl UpdateAuthority {
     /// Get the address of the update authority.
-    pub fn key(&self) -> Pubkey {
+    pub fn key(&self) -> Address {
         match self {
-            Self::None => Pubkey::default(),
+            Self::None => Address::default(),
             Self::Address(address) => *address,
             Self::Collection(address) => *address,
         }

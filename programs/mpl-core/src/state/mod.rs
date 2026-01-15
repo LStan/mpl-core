@@ -28,7 +28,7 @@ pub use update_authority::*;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use num_derive::{FromPrimitive, ToPrimitive};
-use solana_program::pubkey::Pubkey;
+use pinocchio::Address;
 
 /// An enum representing the two types of data, compressed (stored in ledger) and uncompressed (stored in account state).
 #[repr(C)]
@@ -55,7 +55,7 @@ pub enum Authority {
     /// A pubkey that is the authority over a plugin.
     Address {
         /// The address of the authority.
-        address: Pubkey,
+        address: Address,
     },
 }
 
@@ -125,7 +125,7 @@ mod tests {
             Authority::Owner,
             Authority::UpdateAuthority,
             Authority::Address {
-                address: Pubkey::default(),
+                address: Address::default(),
             },
         ];
         assert_eq!(
@@ -134,7 +134,7 @@ mod tests {
             "Must test all Authority variants"
         );
         for authority in authorities {
-            let serialized = authority.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&authority).unwrap();
             assert_eq!(serialized.len(), authority.len());
         }
     }
@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn test_key_len() {
         for key in Key::iter() {
-            let serialized = key.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&key).unwrap();
             assert_eq!(serialized.len(), key.len());
         }
     }

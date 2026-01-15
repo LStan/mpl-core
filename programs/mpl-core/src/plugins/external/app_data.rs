@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::program_error::ProgramError;
+use pinocchio::error::ProgramError;
 
 use crate::plugins::abstain;
 

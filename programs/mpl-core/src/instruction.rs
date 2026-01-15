@@ -1,6 +1,6 @@
 #![allow(missing_docs)]
 use borsh::{BorshDeserialize, BorshSerialize};
-use shank::{ShankContext, ShankInstruction};
+use shank::ShankInstruction;
 
 use crate::processor::{
     AddCollectionExternalPluginAdapterV1Args, AddCollectionPluginV1Args,
@@ -16,7 +16,7 @@ use crate::processor::{
 };
 
 /// Instructions supported by the mpl-core program.
-#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, ShankContext, ShankInstruction)]
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, ShankInstruction)]
 #[rustfmt::skip]
 pub(crate) enum MplAssetInstruction {
     /// Create a new mpl-core Asset.

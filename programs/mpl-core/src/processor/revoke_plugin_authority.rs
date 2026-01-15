@@ -1,20 +1,16 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        RevokeCollectionPluginAuthorityV1Accounts, RevokePluginAuthorityV1Accounts,
-    },
     plugins::{
         fetch_wrapped_plugin, revoke_authority_on_plugin, Plugin, PluginHeaderV1, PluginRegistryV1,
         PluginType,
     },
     state::{AssetV1, CollectionV1, Key},
     utils::{
-        fetch_core_data, load_key, resolve_authority, resolve_pubkey_to_authorities,
-        resolve_pubkey_to_authorities_collection, validate_asset_permissions,
+        assert_signer, fetch_core_data, load_key, resolve_authority, resolve_pubkey_to_authorities,
+        resolve_pubkey_to_authorities_collection, to_optional_account, validate_asset_permissions,
         validate_collection_permissions,
     },
 };
@@ -25,43 +21,50 @@ pub(crate) struct RevokePluginAuthorityV1Args {
     pub plugin_type: PluginType,
 }
 
-pub(crate) fn revoke_plugin_authority<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn revoke_plugin_authority(
+    accounts: &[AccountView],
     args: RevokePluginAuthorityV1Args,
 ) -> ProgramResult {
-    let ctx = RevokePluginAuthorityV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Revoke plugin authority for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Revoke plugin authority for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
-    let (mut asset, plugin_header, mut plugin_registry) =
-        fetch_core_data::<AssetV1>(ctx.accounts.asset)?;
+    let (mut asset, plugin_header, mut plugin_registry) = fetch_core_data::<AssetV1>(asset_view)?;
 
     let (plugin_authority, plugin) =
-        fetch_wrapped_plugin::<AssetV1>(ctx.accounts.asset, Some(&asset), args.plugin_type)?;
+        fetch_wrapped_plugin::<AssetV1>(asset_view, Some(&asset), args.plugin_type)?;
 
     // Validate asset permissions.
     let _ = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         Some(&plugin),
@@ -79,20 +82,18 @@ pub(crate) fn revoke_plugin_authority<'a>(
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
-    let resolved_authorities =
-        resolve_pubkey_to_authorities(authority, ctx.accounts.collection, &asset)?;
+    let resolved_authorities = resolve_pubkey_to_authorities(authority, collection_view, &asset)?;
     let payer = if resolved_authorities.contains(&plugin.manager()) {
-        ctx.accounts.payer
+        payer_view
     } else {
-        ctx.accounts.asset
+        asset_view
     };
 
     process_revoke_plugin_authority(
-        ctx.accounts.asset,
+        asset_view,
         payer,
-        ctx.accounts.system_program,
         &args.plugin_type,
         plugin_header.as_ref(),
         plugin_registry.as_mut(),
@@ -105,40 +106,44 @@ pub(crate) struct RevokeCollectionPluginAuthorityV1Args {
     pub plugin_type: PluginType,
 }
 
-pub(crate) fn revoke_collection_plugin_authority<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn revoke_collection_plugin_authority(
+    accounts: &[AccountView],
     args: RevokeCollectionPluginAuthorityV1Args,
 ) -> ProgramResult {
-    let ctx = RevokeCollectionPluginAuthorityV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
     let (collection, plugin_header, mut plugin_registry) =
-        fetch_core_data::<CollectionV1>(ctx.accounts.collection)?;
+        fetch_core_data::<CollectionV1>(collection_view)?;
 
-    let (plugin_authority, plugin) = fetch_wrapped_plugin::<CollectionV1>(
-        ctx.accounts.collection,
-        Some(&collection),
-        args.plugin_type,
-    )?;
+    let (plugin_authority, plugin) =
+        fetch_wrapped_plugin::<CollectionV1>(collection_view, Some(&collection), args.plugin_type)?;
 
     // Validate collection permissions.
     let _ = validate_collection_permissions(
         accounts,
         authority,
-        ctx.accounts.collection,
+        collection_view,
         None,
         Some(&plugin),
         Some(&plugin_authority),
@@ -153,17 +158,16 @@ pub(crate) fn revoke_collection_plugin_authority<'a>(
     )?;
 
     let resolved_authorities =
-        resolve_pubkey_to_authorities_collection(authority, ctx.accounts.collection)?;
+        resolve_pubkey_to_authorities_collection(authority, collection_view)?;
     let payer = if resolved_authorities.contains(&plugin.manager()) {
-        ctx.accounts.payer
+        payer_view
     } else {
-        ctx.accounts.collection
+        collection_view
     };
 
     process_revoke_plugin_authority(
-        ctx.accounts.collection,
+        collection_view,
         payer,
-        ctx.accounts.system_program,
         &args.plugin_type,
         plugin_header.as_ref(),
         plugin_registry.as_mut(),
@@ -171,10 +175,9 @@ pub(crate) fn revoke_collection_plugin_authority<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_revoke_plugin_authority<'a>(
-    core_info: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+fn process_revoke_plugin_authority(
+    core_info: &AccountView,
+    payer: &AccountView,
     plugin_type: &PluginType,
     plugin_header: Option<&PluginHeaderV1>,
     plugin_registry: Option<&mut PluginRegistryV1>,
@@ -195,6 +198,5 @@ fn process_revoke_plugin_authority<'a>(
         plugin_header,
         plugin_registry,
         payer,
-        system_program,
     )
 }

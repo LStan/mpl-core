@@ -1,11 +1,6 @@
-use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{
-    account_info::AccountInfo,
-    entrypoint::ProgramResult,
-    program_error::ProgramError,
-    program_memory::{sol_memcpy, sol_memmove},
-    pubkey::Pubkey,
-};
+use borsh::BorshDeserialize;
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+use solana_program_memory::{sol_memcpy, sol_memmove};
 use std::collections::HashSet;
 
 use crate::{
@@ -23,10 +18,9 @@ use super::{
 };
 
 /// Create plugin header and registry if it doesn't exist
-pub fn create_meta_idempotent<'a, T: SolanaAccount + DataBlob>(
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+pub fn create_meta_idempotent<T: SolanaAccount + DataBlob>(
+    account: &AccountView,
+    payer: &AccountView,
 ) -> Result<(T, usize, PluginHeaderV1, PluginRegistryV1), ProgramError> {
     let core = T::load(account, 0)?;
     let header_offset = core.len();
@@ -49,7 +43,6 @@ pub fn create_meta_idempotent<'a, T: SolanaAccount + DataBlob>(
         resize_or_reallocate_account(
             account,
             payer,
-            system_program,
             header.plugin_registry_offset + registry.len(),
         )?;
 
@@ -67,11 +60,10 @@ pub fn create_meta_idempotent<'a, T: SolanaAccount + DataBlob>(
 }
 
 /// Create plugin header and registry
-pub fn create_plugin_meta<'a, T: SolanaAccount + DataBlob>(
+pub fn create_plugin_meta<T: SolanaAccount + DataBlob>(
     asset: &T,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> Result<(usize, PluginHeaderV1, PluginRegistryV1), ProgramError> {
     let header_offset = asset.len();
 
@@ -91,7 +83,6 @@ pub fn create_plugin_meta<'a, T: SolanaAccount + DataBlob>(
     resize_or_reallocate_account(
         account,
         payer,
-        system_program,
         header.plugin_registry_offset + registry.len(),
     )?;
 
@@ -102,8 +93,8 @@ pub fn create_plugin_meta<'a, T: SolanaAccount + DataBlob>(
 }
 
 /// Assert that the Plugin metadata has been initialized.
-pub fn assert_plugins_initialized(account: &AccountInfo) -> ProgramResult {
-    let mut bytes: &[u8] = &(*account.data).borrow();
+pub fn assert_plugins_initialized(account: &AccountView) -> ProgramResult {
+    let mut bytes: &[u8] = &account.try_borrow().unwrap();
     let asset = AssetV1::deserialize(&mut bytes)?;
 
     if asset.len() == account.data_len() {
@@ -115,7 +106,7 @@ pub fn assert_plugins_initialized(account: &AccountInfo) -> ProgramResult {
 
 /// Fetch the plugin from the registry.
 pub fn fetch_plugin<T: DataBlob + SolanaAccount, U: BorshDeserialize>(
-    account: &AccountInfo,
+    account: &AccountView,
     plugin_type: PluginType,
 ) -> Result<(Authority, U, usize), ProgramError> {
     let asset = T::load(account, 0)?;
@@ -135,14 +126,15 @@ pub fn fetch_plugin<T: DataBlob + SolanaAccount, U: BorshDeserialize>(
         .ok_or(MplCoreError::PluginNotFound)?;
 
     // Deserialize the plugin.
-    let plugin = Plugin::deserialize(&mut &(*account.data).borrow()[registry_record.offset..])?;
+    let plugin =
+        Plugin::deserialize(&mut &(account.try_borrow().unwrap())[registry_record.offset..])?;
 
     if PluginType::from(&plugin) != plugin_type {
         return Err(MplCoreError::PluginNotFound.into());
     }
 
     let inner = U::deserialize(
-        &mut &(*account.data).borrow()[registry_record
+        &mut &account.try_borrow().unwrap()[registry_record
             .offset
             .checked_add(1)
             .ok_or(MplCoreError::NumericalOverflow)?..],
@@ -154,7 +146,7 @@ pub fn fetch_plugin<T: DataBlob + SolanaAccount, U: BorshDeserialize>(
 
 /// Fetch the plugin from the registry.
 pub fn fetch_wrapped_plugin<T: DataBlob + SolanaAccount>(
-    account: &AccountInfo,
+    account: &AccountView,
     core: Option<&T>,
     plugin_type: PluginType,
 ) -> Result<(Authority, Plugin), ProgramError> {
@@ -182,7 +174,8 @@ pub fn fetch_wrapped_plugin<T: DataBlob + SolanaAccount>(
         .ok_or(MplCoreError::PluginNotFound)?;
 
     // Deserialize the plugin.
-    let plugin = Plugin::deserialize(&mut &(*account.data).borrow()[registry_record.offset..])?;
+    let plugin =
+        Plugin::deserialize(&mut &account.try_borrow().unwrap()[registry_record.offset..])?;
 
     // Return the plugin and its authority.
     Ok((registry_record.authority, plugin))
@@ -190,7 +183,7 @@ pub fn fetch_wrapped_plugin<T: DataBlob + SolanaAccount>(
 
 /// Fetch the external plugin adapter from the registry.
 pub fn fetch_wrapped_external_plugin_adapter<T: DataBlob + SolanaAccount>(
-    account: &AccountInfo,
+    account: &AccountView,
     core: Option<&T>,
     plugin_key: &ExternalPluginAdapterKey,
 ) -> Result<(ExternalRegistryRecord, ExternalPluginAdapter), ProgramError> {
@@ -215,8 +208,9 @@ pub fn fetch_wrapped_external_plugin_adapter<T: DataBlob + SolanaAccount>(
 
     if let (_, Some(record)) = result {
         // Deserialize the plugin.
-        let plugin =
-            ExternalPluginAdapter::deserialize(&mut &(*account.data).borrow()[record.offset..])?;
+        let plugin = ExternalPluginAdapter::deserialize(
+            &mut &account.try_borrow().unwrap()[record.offset..],
+        )?;
 
         // Return the plugin and its authority.
         Ok((record.clone(), plugin))
@@ -226,7 +220,7 @@ pub fn fetch_wrapped_external_plugin_adapter<T: DataBlob + SolanaAccount>(
 }
 
 /// Fetch the plugin registry.
-pub fn fetch_plugins(account: &AccountInfo) -> Result<Vec<RegistryRecord>, ProgramError> {
+pub fn fetch_plugins(account: &AccountView) -> Result<Vec<RegistryRecord>, ProgramError> {
     let asset = AssetV1::load(account, 0)?;
 
     if asset.len() == account.data_len() {
@@ -242,7 +236,7 @@ pub fn fetch_plugins(account: &AccountInfo) -> Result<Vec<RegistryRecord>, Progr
 
 /// List all plugins in an account.
 pub fn list_plugins<T: DataBlob + SolanaAccount>(
-    account: &AccountInfo,
+    account: &AccountView,
 ) -> Result<Vec<PluginType>, ProgramError> {
     let asset = T::load(account, 0)?;
 
@@ -262,15 +256,14 @@ pub fn list_plugins<T: DataBlob + SolanaAccount>(
 
 /// Add a plugin to the registry and initialize it.
 #[allow(clippy::too_many_arguments)]
-pub fn initialize_plugin<'a, T: DataBlob + SolanaAccount>(
+pub fn initialize_plugin<T: DataBlob + SolanaAccount>(
     plugin: &Plugin,
     authority: &Authority,
     header_offset: usize,
     plugin_header: &mut PluginHeaderV1,
     plugin_registry: &mut PluginRegistryV1,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     let plugin_type = plugin.into();
     let plugin_size = plugin.len();
@@ -310,7 +303,7 @@ pub fn initialize_plugin<'a, T: DataBlob + SolanaAccount>(
         .checked_add(size_increase)
         .ok_or(MplCoreError::NumericalOverflow)?;
 
-    resize_or_reallocate_account(account, payer, system_program, new_size)?;
+    resize_or_reallocate_account(account, payer, new_size)?;
     plugin_header.save(account, header_offset)?;
     plugin.save(account, old_registry_offset)?;
     plugin_registry.save(account, new_registry_offset)?;
@@ -320,14 +313,13 @@ pub fn initialize_plugin<'a, T: DataBlob + SolanaAccount>(
 
 /// Add an external plugin adapter to the registry and initialize it.
 #[allow(clippy::too_many_arguments)]
-pub fn initialize_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
+pub fn initialize_external_plugin_adapter<T: DataBlob + SolanaAccount>(
     init_info: &ExternalPluginAdapterInitInfo,
     header_offset: usize,
     plugin_header: &mut PluginHeaderV1,
     plugin_registry: &mut PluginRegistryV1,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
     appended_data: Option<&[u8]>,
 ) -> ProgramResult {
     let plugin_type = init_info.into();
@@ -413,11 +405,11 @@ pub fn initialize_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
         _ => {}
     };
 
-    let serialized_plugin = plugin.try_to_vec()?;
+    let serialized_plugin = borsh::to_vec(&plugin)?;
     let plugin_size = serialized_plugin.len();
 
     let size_increase = plugin_size
-        .checked_add(new_registry_record.try_to_vec()?.len())
+        .checked_add(borsh::to_vec(&new_registry_record)?.len())
         .ok_or(MplCoreError::NumericalOverflow)?
         .checked_add(new_registry_record.data_len.unwrap_or(0))
         .ok_or(MplCoreError::NumericalOverflow)?;
@@ -445,16 +437,19 @@ pub fn initialize_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
         .checked_add(size_increase)
         .ok_or(MplCoreError::NumericalOverflow)?;
 
-    resize_or_reallocate_account(account, payer, system_program, new_size)?;
+    resize_or_reallocate_account(account, payer, new_size)?;
     plugin_header.save(account, header_offset)?;
     plugin.save(account, old_registry_offset)?;
 
     if let Some(data) = appended_data {
-        sol_memcpy(
-            &mut account.data.borrow_mut()[data_offset..],
-            data,
-            data.len(),
-        );
+        // SAFETY: data lenth is checked
+        unsafe {
+            sol_memcpy(
+                &mut account.try_borrow_mut().unwrap()[data_offset..],
+                data,
+                data.len(),
+            );
+        }
     };
 
     plugin_registry.save(account, new_registry_offset)?;
@@ -464,14 +459,13 @@ pub fn initialize_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
 
 /// Add an external plugin adapter to the registry and initialize it.
 #[allow(clippy::too_many_arguments)]
-pub fn update_external_plugin_adapter_data<'a, T: DataBlob + SolanaAccount>(
+pub fn update_external_plugin_adapter_data<T: DataBlob + SolanaAccount>(
     record: &ExternalRegistryRecord,
     core: Option<&T>,
     plugin_header: &mut PluginHeaderV1,
     plugin_registry: &mut PluginRegistryV1,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
     data: &[u8],
 ) -> ProgramResult {
     // Extract the data offset and data length as they should always be set.
@@ -494,7 +488,7 @@ pub fn update_external_plugin_adapter_data<'a, T: DataBlob + SolanaAccount>(
         .checked_add(size_diff)
         .ok_or(MplCoreError::NumericalOverflow)?;
 
-    resize_or_reallocate_account(account, payer, system_program, new_size as usize)?;
+    resize_or_reallocate_account(account, payer, new_size as usize)?;
 
     let next_plugin_offset = data_offset
         .checked_add(data_len)
@@ -508,7 +502,7 @@ pub fn update_external_plugin_adapter_data<'a, T: DataBlob + SolanaAccount>(
     // checked arithmetic, so it will always be less than or equal to account.data_len().
     // This will fail and revert state if there is a memory violation.
     unsafe {
-        let base = account.data.borrow_mut().as_mut_ptr();
+        let base = account.try_borrow_mut().unwrap().as_mut_ptr();
         sol_memmove(
             base.add(new_next_plugin_offset as usize),
             base.add(next_plugin_offset),
@@ -516,11 +510,14 @@ pub fn update_external_plugin_adapter_data<'a, T: DataBlob + SolanaAccount>(
         )
     }
 
-    sol_memcpy(
-        &mut account.data.borrow_mut()[data_offset..],
-        data,
-        new_data_len,
-    );
+    // SAFETY: data lenth is checked
+    unsafe {
+        sol_memcpy(
+            &mut account.try_borrow_mut().unwrap()[data_offset..],
+            data,
+            new_data_len,
+        );
+    }
 
     // Find the record in the registry and update the data length.
     let record_index = plugin_registry
@@ -567,12 +564,11 @@ pub(crate) fn validate_lifecycle_checks(
 }
 
 /// Remove a plugin from the registry and delete it.
-pub fn delete_plugin<'a, T: DataBlob>(
+pub fn delete_plugin<T: DataBlob>(
     plugin_type: &PluginType,
     asset: &T,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     if asset.len() == account.data_len() {
         return Err(MplCoreError::PluginNotFound.into());
@@ -588,12 +584,12 @@ pub fn delete_plugin<'a, T: DataBlob>(
         .position(|record| record.plugin_type == *plugin_type)
     {
         let registry_record = plugin_registry.registry.remove(index);
-        let serialized_registry_record = registry_record.try_to_vec()?;
+        let serialized_registry_record = borsh::to_vec(&registry_record)?;
 
         // Fetch the offset of the plugin to be removed.
         let plugin_offset = registry_record.offset;
         let plugin = Plugin::load(account, plugin_offset)?;
-        let serialized_plugin = plugin.try_to_vec()?;
+        let serialized_plugin = borsh::to_vec(&plugin)?;
 
         // Get the offset of the plugin after the one being removed.
         let next_plugin_offset = plugin_offset
@@ -623,7 +619,7 @@ pub fn delete_plugin<'a, T: DataBlob>(
         // checked arithmetic, so it will always be less than or equal to account.data_len().
         // This will fail and revert state if there is a memory violation.
         unsafe {
-            let base = account.data.borrow_mut().as_mut_ptr();
+            let base = account.try_borrow_mut().unwrap().as_mut_ptr();
             sol_memmove(
                 base.add(plugin_offset),
                 base.add(next_plugin_offset),
@@ -639,7 +635,7 @@ pub fn delete_plugin<'a, T: DataBlob>(
 
         plugin_registry.save(account, new_registry_offset)?;
 
-        resize_or_reallocate_account(account, payer, system_program, new_size)?;
+        resize_or_reallocate_account(account, payer, new_size)?;
     } else {
         return Err(MplCoreError::PluginNotFound.into());
     }
@@ -648,12 +644,11 @@ pub fn delete_plugin<'a, T: DataBlob>(
 }
 
 /// Remove a plugin from the registry and delete it.
-pub fn delete_external_plugin_adapter<'a, T: DataBlob>(
+pub fn delete_external_plugin_adapter<T: DataBlob>(
     plugin_key: &ExternalPluginAdapterKey,
     asset: &T,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     if asset.len() == account.data_len() {
         return Err(MplCoreError::ExternalPluginAdapterNotFound.into());
@@ -667,12 +662,12 @@ pub fn delete_external_plugin_adapter<'a, T: DataBlob>(
 
     if let (Some(index), _) = result {
         let registry_record = plugin_registry.external_registry.remove(index);
-        let serialized_registry_record = registry_record.try_to_vec()?;
+        let serialized_registry_record = borsh::to_vec(&registry_record)?;
 
         // Fetch the offset of the plugin to be removed.
         let plugin_offset = registry_record.offset;
         let plugin = ExternalPluginAdapter::load(account, plugin_offset)?;
-        let serialized_plugin = plugin.try_to_vec()?;
+        let serialized_plugin = borsh::to_vec(&plugin)?;
         let serialized_plugin_len = serialized_plugin
             .len()
             .checked_add(registry_record.data_len.unwrap_or(0))
@@ -706,7 +701,7 @@ pub fn delete_external_plugin_adapter<'a, T: DataBlob>(
         // checked arithmetic, so it will always be less than or equal to account.data_len().
         // This will fail and revert state if there is a memory violation.
         unsafe {
-            let base = account.data.borrow_mut().as_mut_ptr();
+            let base = account.try_borrow_mut().unwrap().as_mut_ptr();
             sol_memmove(
                 base.add(plugin_offset),
                 base.add(next_plugin_offset),
@@ -722,7 +717,7 @@ pub fn delete_external_plugin_adapter<'a, T: DataBlob>(
 
         plugin_registry.save(account, new_registry_offset)?;
 
-        resize_or_reallocate_account(account, payer, system_program, new_size)?;
+        resize_or_reallocate_account(account, payer, new_size)?;
     } else {
         return Err(MplCoreError::ExternalPluginAdapterNotFound.into());
     }
@@ -732,14 +727,13 @@ pub fn delete_external_plugin_adapter<'a, T: DataBlob>(
 
 /// Add an authority to a plugin.
 #[allow(clippy::too_many_arguments)]
-pub fn approve_authority_on_plugin<'a, T: CoreAsset>(
+pub fn approve_authority_on_plugin<T: CoreAsset>(
     plugin_type: &PluginType,
     new_authority: &Authority,
-    account: &AccountInfo<'a>,
+    account: &AccountView,
     plugin_header: &PluginHeaderV1,
     plugin_registry: &mut PluginRegistryV1,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    payer: &AccountView,
 ) -> ProgramResult {
     let registry_record = &mut plugin_registry
         .registry
@@ -749,13 +743,13 @@ pub fn approve_authority_on_plugin<'a, T: CoreAsset>(
 
     registry_record.authority = *new_authority;
 
-    let authority_bytes = new_authority.try_to_vec()?;
+    let authority_bytes = borsh::to_vec(new_authority)?;
 
     let new_size = account
         .data_len()
         .checked_add(authority_bytes.len())
         .ok_or(MplCoreError::NumericalOverflow)?;
-    resize_or_reallocate_account(account, payer, system_program, new_size)?;
+    resize_or_reallocate_account(account, payer, new_size)?;
 
     plugin_registry.save(account, plugin_header.plugin_registry_offset)?;
 
@@ -764,13 +758,12 @@ pub fn approve_authority_on_plugin<'a, T: CoreAsset>(
 
 /// Remove an authority from a plugin.
 #[allow(clippy::too_many_arguments)]
-pub fn revoke_authority_on_plugin<'a>(
+pub fn revoke_authority_on_plugin(
     plugin_type: &PluginType,
-    account: &AccountInfo<'a>,
+    account: &AccountView,
     plugin_header: &PluginHeaderV1,
     plugin_registry: &mut PluginRegistryV1,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    payer: &AccountView,
 ) -> ProgramResult {
     let registry_record = &mut plugin_registry
         .registry
@@ -778,9 +771,9 @@ pub fn revoke_authority_on_plugin<'a>(
         .find(|record| record.plugin_type == *plugin_type)
         .ok_or(MplCoreError::PluginNotFound)?;
 
-    let old_authority_bytes = registry_record.authority.try_to_vec()?;
+    let old_authority_bytes = borsh::to_vec(&registry_record.authority)?;
     registry_record.authority = registry_record.plugin_type.manager();
-    let new_authority_bytes = registry_record.authority.try_to_vec()?;
+    let new_authority_bytes = borsh::to_vec(&registry_record.authority)?;
 
     let size_diff = (new_authority_bytes.len() as isize)
         .checked_sub(old_authority_bytes.len() as isize)
@@ -789,7 +782,7 @@ pub fn revoke_authority_on_plugin<'a>(
     let new_size = (account.data_len() as isize)
         .checked_add(size_diff)
         .ok_or(MplCoreError::NumericalOverflow)?;
-    resize_or_reallocate_account(account, payer, system_program, new_size as usize)?;
+    resize_or_reallocate_account(account, payer, new_size as usize)?;
 
     plugin_registry.save(account, plugin_header.plugin_registry_offset)?;
 
@@ -799,7 +792,7 @@ pub fn revoke_authority_on_plugin<'a>(
 pub(crate) fn find_external_plugin_adapter<'b>(
     plugin_registry: &'b PluginRegistryV1,
     plugin_key: &ExternalPluginAdapterKey,
-    account: &AccountInfo<'_>,
+    account: &AccountView,
 ) -> Result<(Option<usize>, Option<&'b ExternalRegistryRecord>), ProgramError> {
     for (i, record) in plugin_registry.external_registry.iter().enumerate() {
         if check_plugin_key(record, plugin_key, account)? {
@@ -813,7 +806,7 @@ pub(crate) fn find_external_plugin_adapter<'b>(
 pub(crate) fn find_external_plugin_adapter_mut<'b>(
     plugin_registry: &'b mut PluginRegistryV1,
     plugin_key: &ExternalPluginAdapterKey,
-    account: &AccountInfo<'_>,
+    account: &AccountView,
 ) -> Result<(Option<usize>, Option<&'b mut ExternalRegistryRecord>), ProgramError> {
     for (i, record) in plugin_registry.external_registry.iter_mut().enumerate() {
         let record_ref = &*record;
@@ -829,7 +822,7 @@ pub(crate) fn find_external_plugin_adapter_mut<'b>(
 fn check_plugin_key(
     record_ref: &ExternalRegistryRecord,
     plugin_key: &ExternalPluginAdapterKey,
-    account: &AccountInfo,
+    account: &AccountView,
 ) -> Result<bool, ProgramError> {
     if record_ref.plugin_type == ExternalPluginAdapterType::from(plugin_key)
         && (match plugin_key {
@@ -841,7 +834,9 @@ fn check_plugin_key(
                     .checked_add(1)
                     .ok_or(MplCoreError::NumericalOverflow)?;
                 address
-                    == &match Pubkey::deserialize(&mut &account.data.borrow()[pubkey_offset..]) {
+                    == &match Address::deserialize(
+                        &mut &account.try_borrow().unwrap()[pubkey_offset..],
+                    ) {
                         Ok(address) => address,
                         Err(_) => return Err(MplCoreError::DeserializationError.into()),
                     }
@@ -854,7 +849,7 @@ fn check_plugin_key(
                     .ok_or(MplCoreError::NumericalOverflow)?;
                 authority
                     == &match Authority::deserialize(
-                        &mut &account.data.borrow()[authority_offset..],
+                        &mut &account.try_borrow().unwrap()[authority_offset..],
                     ) {
                         Ok(authority) => authority,
                         Err(_) => return Err(MplCoreError::DeserializationError.into()),
@@ -867,7 +862,7 @@ fn check_plugin_key(
                     .ok_or(MplCoreError::NumericalOverflow)?;
                 linked_data_key
                     == &match LinkedDataKey::deserialize(
-                        &mut &account.data.borrow()[linked_data_key_offset..],
+                        &mut &account.try_borrow().unwrap()[linked_data_key_offset..],
                     ) {
                         Ok(linked_data_key) => linked_data_key,
                         Err(_) => return Err(MplCoreError::DeserializationError.into()),

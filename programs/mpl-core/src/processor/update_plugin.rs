@@ -1,17 +1,14 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_memory::sol_memmove,
-};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
+use solana_program_memory::sol_memmove;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{UpdateCollectionPluginV1Accounts, UpdatePluginV1Accounts},
     plugins::{fetch_wrapped_plugin, Plugin, PluginHeaderV1, PluginRegistryV1, PluginType},
     state::{AssetV1, CollectionV1, DataBlob, Key, SolanaAccount},
     utils::{
-        load_key, resize_or_reallocate_account, resolve_authority, validate_asset_permissions,
-        validate_collection_permissions,
+        assert_signer, load_key, resize_or_reallocate_account, resolve_authority,
+        to_optional_account, validate_asset_permissions, validate_collection_permissions,
     },
 };
 
@@ -21,40 +18,45 @@ pub(crate) struct UpdatePluginV1Args {
     pub plugin: Plugin,
 }
 
-pub(crate) fn update_plugin<'a>(
-    accounts: &'a [AccountInfo<'a>],
-    args: UpdatePluginV1Args,
-) -> ProgramResult {
+pub(crate) fn update_plugin(accounts: &[AccountView], args: UpdatePluginV1Args) -> ProgramResult {
     // Accounts.
-    let ctx = UpdatePluginV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Update plugin for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Update plugin for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
     let (target_plugin_authority, _) =
-        fetch_wrapped_plugin::<AssetV1>(ctx.accounts.asset, None, PluginType::from(&args.plugin))?;
+        fetch_wrapped_plugin::<AssetV1>(asset_view, None, PluginType::from(&args.plugin))?;
 
     let (mut asset, plugin_header, plugin_registry) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         Some(&args.plugin),
@@ -72,16 +74,15 @@ pub(crate) fn update_plugin<'a>(
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
     process_update_plugin(
         asset,
         args.plugin,
         plugin_header,
         plugin_registry,
-        ctx.accounts.asset,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        asset_view,
+        payer_view,
     )
 }
 
@@ -91,29 +92,36 @@ pub(crate) struct UpdateCollectionPluginV1Args {
     pub plugin: Plugin,
 }
 
-pub(crate) fn update_collection_plugin<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn update_collection_plugin(
+    accounts: &[AccountView],
     args: UpdateCollectionPluginV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = UpdateCollectionPluginV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
     let (target_plugin_authority, _) = fetch_wrapped_plugin::<CollectionV1>(
-        ctx.accounts.collection,
+        collection_view,
         None,
         PluginType::from(&args.plugin),
     )?;
@@ -122,7 +130,7 @@ pub(crate) fn update_collection_plugin<'a>(
     let (collection, plugin_header, plugin_registry) = validate_collection_permissions(
         accounts,
         authority,
-        ctx.accounts.collection,
+        collection_view,
         None,
         Some(&args.plugin),
         Some(&target_plugin_authority),
@@ -141,20 +149,18 @@ pub(crate) fn update_collection_plugin<'a>(
         args.plugin,
         plugin_header,
         plugin_registry,
-        ctx.accounts.collection,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        collection_view,
+        payer_view,
     )
 }
 
-fn process_update_plugin<'a, T: DataBlob + SolanaAccount>(
+fn process_update_plugin<T: DataBlob + SolanaAccount>(
     core: T,
     new_plugin: Plugin,
     plugin_header: Option<PluginHeaderV1>,
     plugin_registry: Option<PluginRegistryV1>,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     let mut plugin_registry = plugin_registry.ok_or(MplCoreError::PluginsNotInitialized)?;
     let mut plugin_header = plugin_header.ok_or(MplCoreError::PluginsNotInitialized)?;
@@ -168,8 +174,8 @@ fn process_update_plugin<'a, T: DataBlob + SolanaAccount>(
         .ok_or(MplCoreError::PluginNotFound)?;
 
     let plugin = Plugin::load(account, registry_record.offset)?;
-    let plugin_data = plugin.try_to_vec()?;
-    let new_plugin_data = new_plugin.try_to_vec()?;
+    let plugin_data = borsh::to_vec(&plugin)?;
+    let new_plugin_data = borsh::to_vec(&new_plugin)?;
 
     // The difference in size between the new and old account which is used to calculate the new size of the account.
     let plugin_size = plugin_data.len() as isize;
@@ -198,14 +204,14 @@ fn process_update_plugin<'a, T: DataBlob + SolanaAccount>(
         .checked_add(size_diff)
         .ok_or(MplCoreError::NumericalOverflow)?;
 
-    resize_or_reallocate_account(account, payer, system_program, new_size as usize)?;
+    resize_or_reallocate_account(account, payer, new_size as usize)?;
 
     // SAFETY: `borrow_mut` will always return a valid pointer.
     // new_next_plugin_offset is derived from next_plugin_offset and size_diff using
     // checked arithmetic, so it will always be less than or equal to account.data_len().
     // This will fail and revert state if there is a memory violation.
     unsafe {
-        let base = account.data.borrow_mut().as_mut_ptr();
+        let base = account.try_borrow_mut().unwrap().as_mut_ptr();
         sol_memmove(
             base.add(new_next_plugin_offset as usize),
             base.add(next_plugin_offset as usize),

@@ -1,8 +1,6 @@
-use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, program_error::ProgramError,
-    program_memory::sol_memcpy,
-};
+use borsh::BorshDeserialize;
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
+use solana_program_memory::sol_memcpy;
 
 use crate::{
     error::MplCoreError,
@@ -18,26 +16,28 @@ use crate::{
 use super::resize_or_reallocate_account;
 
 /// Take an `Asset` and Vec of `HashablePluginSchema` and rebuild the asset in account space.
-pub(crate) fn rebuild_account_state_from_proof_data<'a>(
+pub(crate) fn rebuild_account_state_from_proof_data(
     asset: AssetV1,
     plugins: Vec<HashablePluginSchema>,
-    asset_info: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    asset_view: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
-    let serialized_data = asset.try_to_vec()?;
-    resize_or_reallocate_account(asset_info, payer, system_program, serialized_data.len())?;
+    let serialized_data = borsh::to_vec(&asset)?;
+    resize_or_reallocate_account(asset_view, payer, serialized_data.len())?;
 
-    sol_memcpy(
-        &mut asset_info.try_borrow_mut_data()?,
-        &serialized_data,
-        serialized_data.len(),
-    );
+    // SAFETY: We just resized the account to the correct size.
+    unsafe {
+        sol_memcpy(
+            &mut asset_view.try_borrow_mut()?,
+            &serialized_data,
+            serialized_data.len(),
+        );
+    }
 
     // Add the plugins.
     if !plugins.is_empty() {
         let (_, header_offset, mut plugin_header, mut plugin_registry) =
-            create_meta_idempotent::<AssetV1>(asset_info, payer, system_program)?;
+            create_meta_idempotent::<AssetV1>(asset_view, payer)?;
 
         for plugin in plugins {
             initialize_plugin::<AssetV1>(
@@ -46,9 +46,8 @@ pub(crate) fn rebuild_account_state_from_proof_data<'a>(
                 header_offset,
                 &mut plugin_header,
                 &mut plugin_registry,
-                asset_info,
+                asset_view,
                 payer,
-                system_program,
             )?;
         }
     }
@@ -57,12 +56,11 @@ pub(crate) fn rebuild_account_state_from_proof_data<'a>(
 }
 
 /// Take `Asset` and `PluginRegistry` for a decompressed asset, and compress into account space.
-pub(crate) fn compress_into_account_space<'a>(
+pub(crate) fn compress_into_account_space(
     mut asset: AssetV1,
     plugin_registry: Option<PluginRegistryV1>,
-    asset_info: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    asset_view: &AccountView,
+    payer: &AccountView,
 ) -> Result<CompressionProof, ProgramError> {
     // Initialize or increment the sequence number when compressing.
     let seq = asset.seq.unwrap_or(0).saturating_add(1);
@@ -78,7 +76,8 @@ pub(crate) fn compress_into_account_space<'a>(
         registry_records.sort_by(RegistryRecord::compare_offsets);
 
         for (i, record) in registry_records.into_iter().enumerate() {
-            let plugin = Plugin::deserialize(&mut &(*asset_info.data).borrow()[record.offset..])?;
+            let plugin =
+                Plugin::deserialize(&mut &asset_view.try_borrow().unwrap()[record.offset..])?;
 
             let hashable_plugin_schema = HashablePluginSchema {
                 index: i,
@@ -99,22 +98,25 @@ pub(crate) fn compress_into_account_space<'a>(
     };
 
     let hashed_asset = HashedAssetV1::new(hashed_asset_schema.hash()?);
-    let serialized_data = hashed_asset.try_to_vec()?;
+    let serialized_data = borsh::to_vec(&hashed_asset)?;
 
-    resize_or_reallocate_account(asset_info, payer, system_program, serialized_data.len())?;
+    resize_or_reallocate_account(asset_view, payer, serialized_data.len())?;
 
-    sol_memcpy(
-        &mut asset_info.try_borrow_mut_data()?,
-        &serialized_data,
-        serialized_data.len(),
-    );
+    // SAFETY: We just resized the account to the correct size.
+    unsafe {
+        sol_memcpy(
+            &mut asset_view.try_borrow_mut()?,
+            &serialized_data,
+            serialized_data.len(),
+        );
+    }
 
     Ok(compression_proof)
 }
 
 /// Check that a compression proof results in same on-chain hash.
 pub(crate) fn verify_proof(
-    hashed_asset: &AccountInfo,
+    hashed_asset: &AccountView,
     compression_proof: &CompressionProof,
 ) -> Result<(AssetV1, Vec<HashablePluginSchema>), ProgramError> {
     let asset = AssetV1::from(compression_proof.clone());

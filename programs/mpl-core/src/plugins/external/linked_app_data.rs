@@ -1,4 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use pinocchio::error::ProgramError;
 
 use crate::plugins::{
     Authority, ExternalPluginAdapterSchema, PluginValidation, PluginValidationContext,
@@ -32,9 +33,9 @@ impl PluginValidation for LinkedAppData {
     fn validate_create(
         &self,
         ctx: &PluginValidationContext,
-    ) -> Result<ValidationResult, solana_program::program_error::ProgramError> {
-        solana_program::msg!("LinkedAppData::validate_create");
-        if ctx.asset_info.is_some() {
+    ) -> Result<ValidationResult, ProgramError> {
+        solana_program_log::log("LinkedAppData::validate_create");
+        if ctx.asset_view.is_some() {
             Ok(ValidationResult::Rejected)
         } else {
             Ok(ValidationResult::Pass)

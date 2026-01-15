@@ -1,6 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use modular_bitfield::{bitfield, specifiers::B29};
-use solana_program::{account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, AccountView, Address};
 use std::collections::BTreeMap;
 
 use crate::{
@@ -298,7 +298,7 @@ impl Plugin {
                 .unwrap()
                 .contains(ctx.self_authority)
         {
-            solana_program::msg!("{}:{}:Base:Approved", std::file!(), std::line!());
+            solana_program_log::log!("{}:{}:Base:Approved", std::file!(), std::line!());
             ValidationResult::Approved
         } else {
             ValidationResult::Pass
@@ -344,7 +344,7 @@ impl Plugin {
         && ctx.target_plugin.is_some()
         && PluginType::from(ctx.target_plugin.unwrap()) == PluginType::from(plugin)
         {
-            solana_program::msg!("{}:{}:Base:Approved", std::file!(), std::line!());
+            solana_program_log::log!("{}:{}:Base:Approved", std::file!(), std::line!());
             ValidationResult::Approved
         } else {
             ValidationResult::Pass
@@ -454,7 +454,7 @@ pub(crate) use abstain;
 // Create a shortcut macro for rejecting a lifecycle action.
 macro_rules! reject {
     () => {{
-        solana_program::msg!("{}:{}:Reject", std::file!(), std::line!());
+        solana_program_log::log!("{}:{}:Reject", std::file!(), std::line!());
         Ok(ValidationResult::Rejected)
     }};
 }
@@ -463,7 +463,7 @@ pub(crate) use reject;
 // Create a shortcut macro for approving a lifecycle action.
 macro_rules! approve {
     () => {{
-        solana_program::msg!("{}:{}:Approve", std::file!(), std::line!());
+        solana_program_log::log!("{}:{}:Approve", std::file!(), std::line!());
         Ok(ValidationResult::Approved)
     }};
 }
@@ -472,7 +472,7 @@ pub(crate) use approve;
 // Create a shortcut macro for force-approving a lifecycle action.
 macro_rules! force_approve {
     () => {{
-        solana_program::msg!("{}:{}:ForceApprove", std::file!(), std::line!());
+        solana_program_log::log!("{}:{}:ForceApprove", std::file!(), std::line!());
         Ok(ValidationResult::ForceApproved)
     }};
 }
@@ -504,23 +504,23 @@ impl From<ExternalValidationResult> for ValidationResult {
 /// The required context for a plugin validation.
 pub(crate) struct PluginValidationContext<'a, 'b> {
     /// This list of all the accounts passed into the instruction.
-    pub accounts: &'a [AccountInfo<'a>],
+    pub accounts: &'a [AccountView],
     /// The asset account.
-    pub asset_info: Option<&'a AccountInfo<'a>>,
+    pub asset_view: Option<&'a AccountView>,
     /// The collection account.
-    pub collection_info: Option<&'a AccountInfo<'a>>,
+    pub collection_view: Option<&'a AccountView>,
     /// The authority of the current (self) plugin
     pub self_authority: &'b Authority,
     /// The authority account info of ix `authority` signer
-    pub authority_info: &'a AccountInfo<'a>,
+    pub authority_view: &'a AccountView,
     /// The authorities types which match the authority signer
     pub resolved_authorities: Option<&'b [Authority]>,
     /// The new owner account for transfers
-    pub new_owner: Option<&'a AccountInfo<'a>>,
+    pub new_owner: Option<&'a AccountView>,
     /// The new asset authority address.
     pub new_asset_authority: Option<&'b UpdateAuthority>,
     /// The new collection authority address.
-    pub new_collection_authority: Option<&'b Pubkey>,
+    pub new_collection_authority: Option<&'b Address>,
     /// The plugin being acted upon with new data from the ix if any. This None for create.
     pub target_plugin: Option<&'b Plugin>,
     /// The authority of the target plugin.
@@ -669,18 +669,18 @@ pub(crate) trait PluginValidation {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn validate_plugin_checks<'a>(
     key: Key,
-    accounts: &'a [AccountInfo<'a>],
+    accounts: &'a [AccountView],
     checks: &BTreeMap<PluginType, (Key, CheckResult, RegistryRecord)>,
-    authority: &'a AccountInfo<'a>,
-    new_owner: Option<&'a AccountInfo<'a>>,
+    authority: &'a AccountView,
+    new_owner: Option<&'a AccountView>,
     new_asset_authority: Option<&UpdateAuthority>,
-    new_collection_authority: Option<&Pubkey>,
+    new_collection_authority: Option<&Address>,
     new_plugin: Option<&Plugin>,
     new_plugin_authority: Option<&Authority>,
     new_external_plugin: Option<&ExternalPluginAdapter>,
     new_external_plugin_authority: Option<&Authority>,
-    asset: Option<&'a AccountInfo<'a>>,
-    collection: Option<&'a AccountInfo<'a>>,
+    asset: Option<&'a AccountView>,
+    collection: Option<&'a AccountView>,
     resolved_authorities: &[Authority],
     plugin_validate_fp: fn(
         &Plugin,
@@ -704,10 +704,10 @@ pub(crate) fn validate_plugin_checks<'a>(
 
             let validation_ctx = PluginValidationContext {
                 accounts,
-                asset_info: asset,
-                collection_info: collection,
+                asset_view: asset,
+                collection_view: collection,
                 self_authority: &registry_record.authority,
-                authority_info: authority,
+                authority_view: authority,
                 resolved_authorities: Some(resolved_authorities),
                 new_owner,
                 new_asset_authority,
@@ -746,21 +746,21 @@ pub(crate) fn validate_plugin_checks<'a>(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn validate_external_plugin_adapter_checks<'a>(
     key: Key,
-    accounts: &'a [AccountInfo<'a>],
+    accounts: &'a [AccountView],
     external_checks: &BTreeMap<
         ExternalPluginAdapterKey,
         (Key, ExternalCheckResultBits, ExternalRegistryRecord),
     >,
-    authority: &'a AccountInfo<'a>,
-    new_owner: Option<&'a AccountInfo<'a>>,
+    authority: &'a AccountView,
+    new_owner: Option<&'a AccountView>,
     new_asset_authority: Option<&UpdateAuthority>,
-    new_collection_authority: Option<&Pubkey>,
+    new_collection_authority: Option<&Address>,
     new_plugin: Option<&Plugin>,
     new_plugin_authority: Option<&Authority>,
     new_external_plugin: Option<&ExternalPluginAdapter>,
     new_external_plugin_authority: Option<&Authority>,
-    asset: Option<&'a AccountInfo<'a>>,
-    collection: Option<&'a AccountInfo<'a>>,
+    asset: Option<&'a AccountView>,
+    collection: Option<&'a AccountView>,
     resolved_authorities: &[Authority],
     external_plugin_adapter_validate_fp: fn(
         &ExternalPluginAdapter,
@@ -782,10 +782,10 @@ pub(crate) fn validate_external_plugin_adapter_checks<'a>(
 
             let validation_ctx = PluginValidationContext {
                 accounts,
-                asset_info: asset,
-                collection_info: collection,
+                asset_view: asset,
+                collection_view: collection,
                 self_authority: &external_registry_record.authority,
-                authority_info: authority,
+                authority_view: authority,
                 resolved_authorities: Some(resolved_authorities),
                 new_owner,
                 new_asset_authority,
@@ -832,7 +832,7 @@ mod test {
     #[test]
     fn test_external_check_result_size() {
         let fixture = ExternalCheckResult { flags: 0 };
-        let serialized = fixture.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&fixture).unwrap();
         assert_eq!(
             serialized.len(),
             fixture.len(),

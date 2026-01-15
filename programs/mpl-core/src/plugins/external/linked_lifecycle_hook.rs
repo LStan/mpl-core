@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::plugins::{
     Authority, ExternalCheckResult, ExternalPluginAdapterSchema, ExtraAccount,
@@ -14,8 +14,8 @@ use crate::plugins::{
 /// plugin's data offset (which in the account is immediately after this header).
 #[derive(Clone, Debug, BorshSerialize, BorshDeserialize, Eq, PartialEq)]
 pub struct LinkedLifecycleHook {
-    /// The `Pubkey` for the hooked program.
-    pub hooked_program: Pubkey, // 32
+    /// The `Address` for the hooked program.
+    pub hooked_program: Address, // 32
     /// The extra accounts to use for the lifecycle hook.
     pub extra_accounts: Option<Vec<ExtraAccount>>,
     /// The authority of who can update the Lifecycle Hook data. This can be for the purposes
@@ -68,8 +68,8 @@ impl From<&LinkedLifecycleHookInitInfo> for LinkedLifecycleHook {
 /// Lifecycle hook initialization info.
 #[derive(Clone, Debug, BorshSerialize, BorshDeserialize, Eq, PartialEq)]
 pub struct LinkedLifecycleHookInitInfo {
-    /// The `Pubkey` for the hooked program.
-    pub hooked_program: Pubkey,
+    /// The `Address` for the hooked program.
+    pub hooked_program: Address,
     /// Initial plugin authority.
     pub init_plugin_authority: Option<Authority>,
     /// The lifecyle events for which the the external plugin adapter is active.

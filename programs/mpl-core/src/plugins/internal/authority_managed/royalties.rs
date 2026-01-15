@@ -1,20 +1,22 @@
 use std::collections::HashSet;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::error::MplCoreError;
 
-use crate::plugins::{
-    abstain, reject, Plugin, PluginValidation, PluginValidationContext, ValidationResult,
+use crate::{
+    plugins::{
+        abstain, reject, Plugin, PluginValidation, PluginValidationContext, ValidationResult,
+    },
+    state::DataBlob,
 };
-use crate::state::DataBlob;
 
 /// The creator on an asset and whether or not they are verified.
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq)]
 pub struct Creator {
     /// The address of the creator.
-    pub address: Pubkey, // 32
+    pub address: Address, // 32
     /// The percentage of royalties to be paid to the creator.
     pub percentage: u8, // 1
 }
@@ -36,9 +38,9 @@ pub enum RuleSet {
     /// No rules are enforced.
     None, // 1
     /// Allow list of programs that are allowed to transfer, receive, or send the asset.
-    ProgramAllowList(Vec<Pubkey>), // 4
+    ProgramAllowList(Vec<Address>), // 4
     /// Deny list of programs that are not allowed to transfer, receive, or send the asset.
-    ProgramDenyList(Vec<Pubkey>), // 4
+    ProgramDenyList(Vec<Address>), // 4
 }
 
 impl RuleSet {
@@ -120,8 +122,9 @@ impl PluginValidation for Royalties {
         match &self.rule_set {
             RuleSet::None => abstain!(),
             RuleSet::ProgramAllowList(allow_list) => {
-                if allow_list.contains(ctx.authority_info.owner)
-                    && allow_list.contains(new_owner.owner)
+                // SAFETY: owner is not changed during using the reference
+                if allow_list.contains(unsafe { ctx.authority_view.owner() })
+                    && allow_list.contains(unsafe { new_owner.owner() })
                 {
                     abstain!()
                 } else {
@@ -129,8 +132,9 @@ impl PluginValidation for Royalties {
                 }
             }
             RuleSet::ProgramDenyList(deny_list) => {
-                if deny_list.contains(ctx.authority_info.owner)
-                    || deny_list.contains(new_owner.owner)
+                // SAFETY: owner is not changed during using the reference
+                if deny_list.contains(unsafe { ctx.authority_view.owner() })
+                    || deny_list.contains(unsafe { new_owner.owner() })
                 {
                     reject!()
                 } else {
@@ -179,28 +183,28 @@ mod tests {
     #[test]
     fn test_creator_len() {
         let creator = Creator {
-            address: Pubkey::default(),
+            address: Address::default(),
             percentage: 100,
         };
-        let serialized = creator.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&creator).unwrap();
         assert_eq!(serialized.len(), creator.len());
     }
 
     #[test]
     fn test_rule_set_default_len() {
         let rule_set = RuleSet::None;
-        let serialized = rule_set.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&rule_set).unwrap();
         assert_eq!(serialized.len(), rule_set.len());
     }
 
     #[test]
     fn test_rule_set_len() {
         let rule_sets = vec![
-            RuleSet::ProgramAllowList(vec![Pubkey::default()]),
-            RuleSet::ProgramDenyList(vec![Pubkey::default(), Pubkey::default()]),
+            RuleSet::ProgramAllowList(vec![Address::default()]),
+            RuleSet::ProgramDenyList(vec![Address::default(), Address::default()]),
         ];
         for rule_set in rule_sets {
-            let serialized = rule_set.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&rule_set).unwrap();
             assert_eq!(serialized.len(), rule_set.len());
         }
     }
@@ -216,7 +220,7 @@ mod tests {
             Royalties {
                 basis_points: 1,
                 creators: vec![Creator {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                     percentage: 1,
                 }],
                 rule_set: RuleSet::ProgramAllowList(vec![]),
@@ -225,37 +229,37 @@ mod tests {
                 basis_points: 2,
                 creators: vec![
                     Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 2,
                     },
                     Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 3,
                     },
                 ],
-                rule_set: RuleSet::ProgramDenyList(vec![Pubkey::default()]),
+                rule_set: RuleSet::ProgramDenyList(vec![Address::default()]),
             },
             Royalties {
                 basis_points: 3,
                 creators: vec![
                     Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 3,
                     },
                     Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 4,
                     },
                     Creator {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                         percentage: 5,
                     },
                 ],
-                rule_set: RuleSet::ProgramDenyList(vec![Pubkey::default(), Pubkey::default()]),
+                rule_set: RuleSet::ProgramDenyList(vec![Address::default(), Address::default()]),
             },
         ];
         for royalty in royalties {
-            let serialized = royalty.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&royalty).unwrap();
             assert_eq!(serialized.len(), royalty.len());
         }
     }

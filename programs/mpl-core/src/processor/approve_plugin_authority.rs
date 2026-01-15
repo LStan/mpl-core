@@ -1,17 +1,13 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        ApproveCollectionPluginAuthorityV1Accounts, ApprovePluginAuthorityV1Accounts,
-    },
     plugins::{approve_authority_on_plugin, fetch_wrapped_plugin, Plugin, PluginType},
     state::{AssetV1, Authority, CollectionV1, CoreAsset, DataBlob, Key, SolanaAccount},
     utils::{
-        fetch_core_data, load_key, resolve_authority, validate_asset_permissions,
-        validate_collection_permissions,
+        assert_signer, fetch_core_data, load_key, resolve_authority, to_optional_account,
+        validate_asset_permissions, validate_collection_permissions,
     },
 };
 
@@ -22,40 +18,48 @@ pub(crate) struct ApprovePluginAuthorityV1Args {
     pub new_authority: Authority,
 }
 
-pub(crate) fn approve_plugin_authority<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn approve_plugin_authority(
+    accounts: &[AccountView],
     args: ApprovePluginAuthorityV1Args,
 ) -> ProgramResult {
-    let ctx = ApprovePluginAuthorityV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Approve plugin authority for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Approve plugin authority for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
     let (plugin_authority, plugin) =
-        fetch_wrapped_plugin::<AssetV1>(ctx.accounts.asset, None, args.plugin_type)?;
+        fetch_wrapped_plugin::<AssetV1>(asset_view, None, args.plugin_type)?;
 
     // Validate asset permissions.
     let (mut asset, _, _) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         Some(&plugin),
@@ -73,12 +77,11 @@ pub(crate) fn approve_plugin_authority<'a>(
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
     process_approve_plugin_authority::<AssetV1>(
-        ctx.accounts.asset,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        asset_view,
+        payer_view,
         &args.plugin_type,
         &args.new_authority,
     )
@@ -91,34 +94,41 @@ pub(crate) struct ApproveCollectionPluginAuthorityV1Args {
     pub new_authority: Authority,
 }
 
-pub(crate) fn approve_collection_plugin_authority<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn approve_collection_plugin_authority(
+    accounts: &[AccountView],
     args: ApproveCollectionPluginAuthorityV1Args,
 ) -> ProgramResult {
-    let ctx = ApproveCollectionPluginAuthorityV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
     let (plugin_authority, plugin) =
-        fetch_wrapped_plugin::<CollectionV1>(ctx.accounts.collection, None, args.plugin_type)?;
+        fetch_wrapped_plugin::<CollectionV1>(collection_view, None, args.plugin_type)?;
 
     // Validate collection permissions.
     let _ = validate_collection_permissions(
         accounts,
         authority,
-        ctx.accounts.collection,
+        collection_view,
         None,
         Some(&plugin),
         Some(&plugin_authority),
@@ -133,22 +143,20 @@ pub(crate) fn approve_collection_plugin_authority<'a>(
     )?;
 
     process_approve_plugin_authority::<CollectionV1>(
-        ctx.accounts.collection,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        collection_view,
+        payer_view,
         &args.plugin_type,
         &args.new_authority,
     )
 }
 
-fn process_approve_plugin_authority<'a, T: CoreAsset + DataBlob + SolanaAccount>(
-    core_info: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+fn process_approve_plugin_authority<T: CoreAsset + DataBlob + SolanaAccount>(
+    core_view: &AccountView,
+    payer: &AccountView,
     plugin_type: &PluginType,
     new_authority: &Authority,
 ) -> ProgramResult {
-    let (_, plugin_header, plugin_registry) = fetch_core_data::<T>(core_info)?;
+    let (_, plugin_header, plugin_registry) = fetch_core_data::<T>(core_view)?;
 
     let plugin_header = match plugin_header {
         Some(header) => header,
@@ -163,10 +171,9 @@ fn process_approve_plugin_authority<'a, T: CoreAsset + DataBlob + SolanaAccount>
     approve_authority_on_plugin::<T>(
         plugin_type,
         new_authority,
-        core_info,
+        core_view,
         &plugin_header,
         &mut plugin_registry,
         payer,
-        system_program,
     )
 }

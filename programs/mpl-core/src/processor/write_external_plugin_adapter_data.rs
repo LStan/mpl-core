@@ -1,15 +1,8 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_error::ProgramError,
-};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        WriteCollectionExternalPluginAdapterDataV1Accounts,
-        WriteExternalPluginAdapterDataV1Accounts,
-    },
     plugins::{
         create_meta_idempotent, fetch_wrapped_external_plugin_adapter,
         initialize_external_plugin_adapter, update_external_plugin_adapter_data, AppData,
@@ -19,8 +12,8 @@ use crate::{
     },
     state::{AssetV1, Authority, CollectionV1, DataBlob, Key, SolanaAccount},
     utils::{
-        fetch_core_data, load_key, resolve_authority, resolve_pubkey_to_authorities,
-        resolve_pubkey_to_authorities_collection,
+        assert_signer, fetch_core_data, load_key, resolve_authority, resolve_pubkey_to_authorities,
+        resolve_pubkey_to_authorities_collection, to_optional_account,
     },
 };
 
@@ -33,55 +26,60 @@ pub(crate) struct WriteExternalPluginAdapterDataV1Args {
     pub data: Option<Vec<u8>>,
 }
 
-pub(crate) fn write_external_plugin_adapter_data<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn write_external_plugin_adapter_data(
+    accounts: &[AccountView],
     args: WriteExternalPluginAdapterDataV1Args,
 ) -> ProgramResult {
-    let ctx = WriteExternalPluginAdapterDataV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, buffer_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let buffer_view = to_optional_account(buffer_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    let (asset, mut header, mut registry) = fetch_core_data::<AssetV1>(ctx.accounts.asset)?;
+    let (asset, mut header, mut registry) = fetch_core_data::<AssetV1>(asset_view)?;
 
-    let authorities = resolve_pubkey_to_authorities(authority, ctx.accounts.collection, &asset)?;
+    let authorities = resolve_pubkey_to_authorities(authority, collection_view, &asset)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Update plugin for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Update plugin for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
     let (record, plugin) = match args.key {
         ExternalPluginAdapterKey::LifecycleHook(_) | ExternalPluginAdapterKey::AppData(_) => {
-            fetch_wrapped_external_plugin_adapter::<AssetV1>(ctx.accounts.asset, None, &args.key)
+            fetch_wrapped_external_plugin_adapter::<AssetV1>(asset_view, None, &args.key)
         }
         ExternalPluginAdapterKey::LinkedLifecycleHook(_)
         | ExternalPluginAdapterKey::LinkedAppData(_) => {
-            let collection = ctx
-                .accounts
-                .collection
-                .ok_or(MplCoreError::MissingCollection)?;
+            let collection = collection_view.ok_or(MplCoreError::MissingCollection)?;
             fetch_wrapped_external_plugin_adapter::<CollectionV1>(collection, None, &args.key)
         }
         _ => return Err(MplCoreError::UnsupportedOperation.into()),
     }?;
 
     process_write_external_plugin_data::<AssetV1>(
-        ctx.accounts.asset,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
-        ctx.accounts.buffer,
+        asset_view,
+        payer_view,
+        buffer_view,
         args.data.as_deref(),
         &asset,
         &record,
@@ -102,42 +100,45 @@ pub(crate) struct WriteCollectionExternalPluginAdapterDataV1Args {
     pub data: Option<Vec<u8>>,
 }
 
-pub(crate) fn write_collection_external_plugin_adapter_data<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn write_collection_external_plugin_adapter_data(
+    accounts: &[AccountView],
     args: WriteCollectionExternalPluginAdapterDataV1Args,
 ) -> ProgramResult {
-    let ctx = WriteCollectionExternalPluginAdapterDataV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, buffer_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let buffer_view = to_optional_account(buffer_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    let (collection, mut header, mut registry) =
-        fetch_core_data::<CollectionV1>(ctx.accounts.collection)?;
+    let (collection, mut header, mut registry) = fetch_core_data::<CollectionV1>(collection_view)?;
 
-    let authorities = resolve_pubkey_to_authorities_collection(authority, ctx.accounts.collection)?;
+    let authorities = resolve_pubkey_to_authorities_collection(authority, collection_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    let (record, plugin) = fetch_wrapped_external_plugin_adapter::<CollectionV1>(
-        ctx.accounts.collection,
-        None,
-        &args.key,
-    )?;
+    let (record, plugin) =
+        fetch_wrapped_external_plugin_adapter::<CollectionV1>(collection_view, None, &args.key)?;
 
     process_write_external_plugin_data::<CollectionV1>(
-        ctx.accounts.collection,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
-        ctx.accounts.buffer,
+        collection_view,
+        payer_view,
+        buffer_view,
         args.data.as_deref(),
         &collection,
         &record,
@@ -150,11 +151,10 @@ pub(crate) fn write_collection_external_plugin_adapter_data<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
-    buffer: Option<&AccountInfo<'a>>,
+fn process_write_external_plugin_data<T: DataBlob + SolanaAccount>(
+    account: &AccountView,
+    payer: &AccountView,
+    buffer: Option<&AccountView>,
     data: Option<&[u8]>,
     core: &T,
     record: &ExternalRegistryRecord,
@@ -197,7 +197,6 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                     registry,
                     account,
                     payer,
-                    system_program,
                     data,
                 ),
                 (None, Some(buffer)) => update_external_plugin_adapter_data(
@@ -207,8 +206,7 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                     registry,
                     account,
                     payer,
-                    system_program,
-                    &buffer.data.borrow(),
+                    &buffer.try_borrow().unwrap(),
                 ),
                 (Some(_), Some(_)) => Err(MplCoreError::TwoDataSources.into()),
                 (None, None) => Err(MplCoreError::NoDataSources.into()),
@@ -216,7 +214,7 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
         }
         ExternalPluginAdapter::LinkedAppData(app_data) => {
             let (_, header_offset, mut header, mut registry) =
-                create_meta_idempotent::<T>(account, payer, system_program)?;
+                create_meta_idempotent::<T>(account, payer)?;
 
             match fetch_wrapped_external_plugin_adapter(
                 account,
@@ -233,7 +231,6 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                         &mut registry,
                         account,
                         payer,
-                        system_program,
                         data,
                     ),
                     (None, Some(buffer)) => update_external_plugin_adapter_data(
@@ -243,8 +240,7 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                         &mut registry,
                         account,
                         payer,
-                        system_program,
-                        &buffer.data.borrow(),
+                        &buffer.try_borrow().unwrap(),
                     ),
                     (Some(_), Some(_)) => Err(MplCoreError::TwoDataSources.into()),
                     (None, None) => Err(MplCoreError::NoDataSources.into()),
@@ -266,7 +262,6 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                             &mut registry,
                             account,
                             payer,
-                            system_program,
                             Some(data),
                         ),
                         (None, Some(buffer)) => initialize_external_plugin_adapter::<T>(
@@ -279,8 +274,7 @@ fn process_write_external_plugin_data<'a, T: DataBlob + SolanaAccount>(
                             &mut registry,
                             account,
                             payer,
-                            system_program,
-                            Some(&buffer.data.borrow()),
+                            Some(&buffer.try_borrow().unwrap()),
                         ),
                         (Some(_), Some(_)) => Err(MplCoreError::TwoDataSources.into()),
                         (None, None) => Err(MplCoreError::NoDataSources.into()),

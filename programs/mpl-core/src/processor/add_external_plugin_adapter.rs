@@ -1,12 +1,8 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        AddCollectionExternalPluginAdapterV1Accounts, AddExternalPluginAdapterV1Accounts,
-    },
     plugins::{
         create_meta_idempotent, initialize_external_plugin_adapter, ExternalPluginAdapter,
         ExternalPluginAdapterInitInfo, Plugin, PluginType, PluginValidationContext,
@@ -14,7 +10,8 @@ use crate::{
     },
     state::{AssetV1, Authority, CollectionV1, DataBlob, Key, SolanaAccount},
     utils::{
-        load_key, resolve_authority, validate_asset_permissions, validate_collection_permissions,
+        assert_signer, load_key, resolve_authority, to_optional_account,
+        validate_asset_permissions, validate_collection_permissions,
     },
 };
 
@@ -25,28 +22,36 @@ pub(crate) struct AddExternalPluginAdapterV1Args {
     pub init_info: ExternalPluginAdapterInitInfo,
 }
 
-pub(crate) fn add_external_plugin_adapter<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn add_external_plugin_adapter(
+    accounts: &[AccountView],
     args: AddExternalPluginAdapterV1Args,
 ) -> ProgramResult {
-    let ctx = AddExternalPluginAdapterV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Adding plugin to compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log("Error: Adding plugin to compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
@@ -78,10 +83,10 @@ pub(crate) fn add_external_plugin_adapter<'a>(
     .unwrap_or(Authority::UpdateAuthority);
     let validation_ctx = PluginValidationContext {
         accounts,
-        asset_info: Some(ctx.accounts.asset),
-        collection_info: ctx.accounts.collection,
+        asset_view: Some(asset_view),
+        collection_view,
         self_authority: &Authority::UpdateAuthority,
-        authority_info: authority,
+        authority_view: authority,
         resolved_authorities: None,
         new_owner: None,
         new_asset_authority: None,
@@ -105,8 +110,8 @@ pub(crate) fn add_external_plugin_adapter<'a>(
     let (mut asset, _, _) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
+        asset_view,
+        collection_view,
         None,
         None,
         None,
@@ -124,14 +129,9 @@ pub(crate) fn add_external_plugin_adapter<'a>(
     )?;
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
-    process_add_external_plugin_adapter::<AssetV1>(
-        ctx.accounts.asset,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
-        &args.init_info,
-    )
+    process_add_external_plugin_adapter::<AssetV1>(asset_view, payer_view, &args.init_info)
 }
 
 #[repr(C)]
@@ -141,22 +141,29 @@ pub(crate) struct AddCollectionExternalPluginAdapterV1Args {
     pub init_info: ExternalPluginAdapterInitInfo,
 }
 
-pub(crate) fn add_collection_external_plugin_adapter<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn add_collection_external_plugin_adapter(
+    accounts: &[AccountView],
     args: AddCollectionExternalPluginAdapterV1Args,
 ) -> ProgramResult {
-    let ctx = AddCollectionExternalPluginAdapterV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
@@ -181,10 +188,10 @@ pub(crate) fn add_collection_external_plugin_adapter<'a>(
     .unwrap_or(Authority::UpdateAuthority);
     let validation_ctx = PluginValidationContext {
         accounts,
-        asset_info: None,
-        collection_info: Some(ctx.accounts.collection),
+        asset_view: None,
+        collection_view: Some(collection_view),
         self_authority: &Authority::UpdateAuthority,
-        authority_info: authority,
+        authority_view: authority,
         resolved_authorities: None,
         new_owner: None,
         new_asset_authority: None,
@@ -209,7 +216,7 @@ pub(crate) fn add_collection_external_plugin_adapter<'a>(
     let _ = validate_collection_permissions(
         accounts,
         authority,
-        ctx.accounts.collection,
+        collection_view,
         None,
         None,
         None,
@@ -224,21 +231,19 @@ pub(crate) fn add_collection_external_plugin_adapter<'a>(
     )?;
 
     process_add_external_plugin_adapter::<CollectionV1>(
-        ctx.accounts.collection,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        collection_view,
+        payer_view,
         &args.init_info,
     )
 }
 
-fn process_add_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+fn process_add_external_plugin_adapter<T: DataBlob + SolanaAccount>(
+    account: &AccountView,
+    payer: &AccountView,
     init_info: &ExternalPluginAdapterInitInfo,
 ) -> ProgramResult {
     let (_, header_offset, mut plugin_header, mut plugin_registry) =
-        create_meta_idempotent::<T>(account, payer, system_program)?;
+        create_meta_idempotent::<T>(account, payer)?;
     initialize_external_plugin_adapter::<T>(
         init_info,
         header_offset,
@@ -246,7 +251,6 @@ fn process_add_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
         &mut plugin_registry,
         account,
         payer,
-        system_program,
         None,
     )?;
     Ok(())

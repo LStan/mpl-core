@@ -1,59 +1,68 @@
-use solana_program::{rent::Rent, system_program, sysvar::Sysvar};
+use pinocchio::{
+    error::ProgramError,
+    sysvars::{rent::Rent, Sysvar},
+};
 
 use super::*;
 use crate::state::{COLLECT_RECIPIENT1, COLLECT_RECIPIENT2};
 
-use crate::{
-    error::MplCoreError, instruction::accounts::CollectAccounts, state::Key, utils::load_key, ID,
-};
+use crate::{error::MplCoreError, state::Key, utils::load_key, ID};
 
-pub(crate) fn collect<'a>(accounts: &'a [AccountInfo<'a>]) -> ProgramResult {
+pub(crate) fn collect(accounts: &[AccountView]) -> ProgramResult {
     // Accounts.
-    let ctx = CollectAccounts::context(accounts)?;
+    let [recipient1_view, recipient2_view, remaining_accounts @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
 
-    if *ctx.accounts.recipient1.key != COLLECT_RECIPIENT1 {
+    if *recipient1_view.address() != COLLECT_RECIPIENT1 {
         return Err(MplCoreError::IncorrectAccount.into());
     }
 
-    if *ctx.accounts.recipient2.key != COLLECT_RECIPIENT2 {
+    if *recipient2_view.address() != COLLECT_RECIPIENT2 {
         return Err(MplCoreError::IncorrectAccount.into());
     }
 
-    let recipient1_info = ctx.accounts.recipient1;
-    let recipient2_info = ctx.accounts.recipient2;
-
-    for account_info in ctx.remaining_accounts {
-        if account_info.owner != &ID {
+    for account_view in remaining_accounts {
+        if !account_view.owned_by(&ID) {
             return Err(MplCoreError::IncorrectAccount.into());
         }
 
-        collect_from_account(account_info, recipient1_info, recipient2_info)?;
+        // SAFETY: there are no active references to `owner`
+        unsafe {
+            collect_from_account(account_view, recipient1_view, recipient2_view)?;
+        }
     }
 
     Ok(())
 }
 
-fn collect_from_account(
-    account_info: &AccountInfo,
-    dest1_info: &AccountInfo,
-    dest2_info: &AccountInfo,
+/// # Safety
+///
+/// It is undefined behavior to use this method while there is an active reference
+/// to the `owner` of `account_view`
+unsafe fn collect_from_account(
+    account_view: &AccountView,
+    dest1_view: &AccountView,
+    dest2_view: &AccountView,
 ) -> ProgramResult {
     let rent = Rent::get()?;
 
-    let (fee_amount, rent_amount) = match load_key(account_info, 0)? {
+    let (fee_amount, rent_amount) = match load_key(account_view, 0)? {
         Key::Uninitialized => {
-            account_info.assign(&system_program::ID);
+            unsafe {
+                account_view.assign(&pinocchio_system::ID);
+            }
 
-            let uninitialized_rent = rent.minimum_balance(1);
-            let fee_amount = account_info
+            let uninitialized_rent = rent.try_minimum_balance(1)?;
+            let fee_amount = account_view
                 .lamports()
                 .checked_sub(uninitialized_rent)
                 .ok_or(MplCoreError::NumericalOverflowError)?;
             (fee_amount, uninitialized_rent)
         }
         Key::AssetV1 | Key::HashedAssetV1 => {
-            let asset_rent = rent.minimum_balance(account_info.data_len());
-            let fee_amount = account_info
+            let asset_rent = rent.try_minimum_balance(account_view.data_len())?;
+            let fee_amount = account_view
                 .lamports()
                 .checked_sub(asset_rent)
                 .ok_or(MplCoreError::NumericalOverflowError)?;
@@ -67,20 +76,24 @@ fn collect_from_account(
         .checked_div(2)
         .ok_or(MplCoreError::NumericalOverflowError)?;
 
-    **dest1_info.lamports.borrow_mut() = dest1_info
-        .lamports()
-        .checked_add(split_fee_amount)
-        .ok_or(MplCoreError::NumericalOverflowError)?;
-    **dest2_info.lamports.borrow_mut() = dest2_info
-        .lamports()
-        .checked_add(
-            fee_amount
-                .checked_sub(split_fee_amount)
-                .ok_or(MplCoreError::NumericalOverflowError)?,
-        )
-        .ok_or(MplCoreError::NumericalOverflowError)?;
+    dest1_view.set_lamports(
+        dest1_view
+            .lamports()
+            .checked_add(split_fee_amount)
+            .ok_or(MplCoreError::NumericalOverflowError)?,
+    );
+    dest2_view.set_lamports(
+        dest2_view
+            .lamports()
+            .checked_add(
+                fee_amount
+                    .checked_sub(split_fee_amount)
+                    .ok_or(MplCoreError::NumericalOverflowError)?,
+            )
+            .ok_or(MplCoreError::NumericalOverflowError)?,
+    );
 
-    **account_info.lamports.borrow_mut() = rent_amount;
+    account_view.set_lamports(rent_amount);
 
     Ok(())
 }

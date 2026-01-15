@@ -1,8 +1,8 @@
 use crate::{error::MplCoreError, state::Key, utils::load_key};
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, keccak, msg, program::invoke,
-    program_error::ProgramError, pubkey::Pubkey,
+use pinocchio::{
+    cpi::invoke, error::ProgramError, instruction::InstructionView, AccountView, Address,
+    ProgramResult,
 };
 
 use super::UpdateAuthority;
@@ -20,24 +20,24 @@ pub trait SolanaAccount: BorshSerialize + BorshDeserialize {
     fn key() -> Key;
 
     /// Load the account from the given account info starting at the offset.
-    fn load(account: &AccountInfo, offset: usize) -> Result<Self, ProgramError> {
+    fn load(account: &AccountView, offset: usize) -> Result<Self, ProgramError> {
         let key = load_key(account, offset)?;
 
         if key != Self::key() {
             return Err(MplCoreError::DeserializationError.into());
         }
 
-        let mut bytes: &[u8] = &(*account.data).borrow()[offset..];
+        let mut bytes: &[u8] = &account.try_borrow().unwrap()[offset..];
         Self::deserialize(&mut bytes).map_err(|error| {
-            msg!("Error: {}", error);
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::DeserializationError.into()
         })
     }
 
     /// Save the account to the given account info starting at the offset.
-    fn save(&self, account: &AccountInfo, offset: usize) -> ProgramResult {
-        borsh::to_writer(&mut account.data.borrow_mut()[offset..], self).map_err(|error| {
-            msg!("Error: {}", error);
+    fn save(&self, account: &AccountView, offset: usize) -> ProgramResult {
+        borsh::to_writer(&mut account.try_borrow_mut().unwrap()[offset..], self).map_err(|error| {
+            solana_msg::msg!("Error: {}", error);
             MplCoreError::SerializationError.into()
         })
     }
@@ -47,8 +47,8 @@ pub trait SolanaAccount: BorshSerialize + BorshDeserialize {
 pub trait Compressible: BorshSerialize + BorshDeserialize {
     /// Get the hash of the compressed data.
     fn hash(&self) -> Result<[u8; 32], ProgramError> {
-        let serialized_data = self.try_to_vec()?;
-        Ok(keccak::hash(serialized_data.as_slice()).to_bytes())
+        let serialized_data = borsh::to_vec(self)?;
+        Ok(solana_keccak_hasher::hash(serialized_data.as_slice()).to_bytes())
     }
 }
 
@@ -56,8 +56,15 @@ pub trait Compressible: BorshSerialize + BorshDeserialize {
 pub trait Wrappable: BorshSerialize + BorshDeserialize {
     /// Write the data to ledger state by wrapping it in a noop instruction.
     fn wrap(&self) -> ProgramResult {
-        let serialized_data = self.try_to_vec()?;
-        invoke(&spl_noop::instruction(serialized_data), &[])
+        let serialized_data = borsh::to_vec(self)?;
+        invoke(
+            &InstructionView {
+                program_id: &crate::SPL_NOOP_ID,
+                accounts: &[],
+                data: serialized_data.as_slice(),
+            },
+            &[],
+        )
     }
 }
 
@@ -67,5 +74,5 @@ pub trait CoreAsset {
     fn update_authority(&self) -> UpdateAuthority;
 
     /// Get the owner of the asset.
-    fn owner(&self) -> &Pubkey;
+    fn owner(&self) -> &Address;
 }

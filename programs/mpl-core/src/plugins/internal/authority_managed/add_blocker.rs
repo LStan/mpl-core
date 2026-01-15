@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::program_error::ProgramError;
+use pinocchio::error::ProgramError;
 
 use crate::{
     plugins::{
@@ -10,7 +10,6 @@ use crate::{
 
 /// The AddBlocker plugin prevents any plugin except for owner-managed plugins from being added.
 /// The default authority for this plugin is None.
-
 #[repr(C)]
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq, Default)]
 pub struct AddBlocker {}
@@ -46,7 +45,7 @@ mod tests {
     #[test]
     fn test_add_blocker_len() {
         let add_blocker = AddBlocker {};
-        let serialized = add_blocker.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&add_blocker).unwrap();
         assert_eq!(serialized.len(), add_blocker.len());
     }
 }

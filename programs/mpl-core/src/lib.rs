@@ -28,6 +28,9 @@ pub mod state;
 /// Program-wide utility functions.
 pub mod utils;
 
-pub use solana_program;
+pinocchio::address::declare_id!("CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d");
 
-solana_program::declare_id!("CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d");
+const MPL_BUBBLEGUM_ID: pinocchio::Address =
+    pinocchio::address::address!("BGUMAp9Gq7iTEuizy4pqaxsTyUCBK68MDfK752saRPUY");
+const SPL_NOOP_ID: pinocchio::Address =
+    pinocchio::address::address!("noopb9bkMVfRPU8AsbpTUg8AQkHtKwMYZiFUjNRtMmV");

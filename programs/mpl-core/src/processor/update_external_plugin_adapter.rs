@@ -1,14 +1,9 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, msg, program_memory::sol_memmove,
-};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
+use solana_program_memory::sol_memmove;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::{
-        UpdateCollectionExternalPluginAdapterV1Accounts, UpdateExternalPluginAdapterV1Accounts,
-    },
     plugins::{
         fetch_wrapped_external_plugin_adapter, find_external_plugin_adapter_mut,
         ExternalPluginAdapter, ExternalPluginAdapterKey, ExternalPluginAdapterUpdateInfo,
@@ -16,8 +11,9 @@ use crate::{
     },
     state::{AssetV1, CollectionV1, DataBlob, Key, SolanaAccount},
     utils::{
-        fetch_core_data, load_key, resize_or_reallocate_account, resolve_authority,
+        assert_signer, fetch_core_data, load_key, resize_or_reallocate_account, resolve_authority,
         resolve_pubkey_to_authorities, resolve_pubkey_to_authorities_collection,
+        to_optional_account,
     },
 };
 
@@ -30,45 +26,51 @@ pub(crate) struct UpdateExternalPluginAdapterV1Args {
     pub update_info: ExternalPluginAdapterUpdateInfo,
 }
 
-pub(crate) fn update_external_plugin_adapter<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn update_external_plugin_adapter(
+    accounts: &[AccountView],
     args: UpdateExternalPluginAdapterV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = UpdateExternalPluginAdapterV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if let Key::HashedAssetV1 = load_key(ctx.accounts.asset, 0)? {
-        msg!("Error: Update plugin for compressed is not available");
+    if let Key::HashedAssetV1 = load_key(asset_view, 0)? {
+        solana_program_log::log!("Error: Update plugin for compressed is not available");
         return Err(MplCoreError::NotAvailable.into());
     }
 
-    let (mut asset, plugin_header, plugin_registry) =
-        fetch_core_data::<AssetV1>(ctx.accounts.asset)?;
-    let resolved_authorities =
-        resolve_pubkey_to_authorities(authority, ctx.accounts.collection, &asset)?;
+    let (mut asset, plugin_header, plugin_registry) = fetch_core_data::<AssetV1>(asset_view)?;
+    let resolved_authorities = resolve_pubkey_to_authorities(authority, collection_view, &asset)?;
     let (external_registry_record, external_plugin_adapter) =
-        fetch_wrapped_external_plugin_adapter::<AssetV1>(ctx.accounts.asset, None, &args.key)?;
+        fetch_wrapped_external_plugin_adapter::<AssetV1>(asset_view, None, &args.key)?;
 
     let validation_ctx = PluginValidationContext {
         accounts,
-        asset_info: Some(ctx.accounts.asset),
-        collection_info: ctx.accounts.collection,
+        asset_view: Some(asset_view),
+        collection_view,
         self_authority: &external_registry_record.authority,
-        authority_info: authority,
+        authority_view: authority,
         resolved_authorities: Some(&resolved_authorities),
         new_owner: None,
         new_asset_authority: None,
@@ -88,7 +90,7 @@ pub(crate) fn update_external_plugin_adapter<'a>(
     }
 
     // Increment sequence number and save only if it is `Some(_)`.
-    asset.increment_seq_and_save(ctx.accounts.asset)?;
+    asset.increment_seq_and_save(asset_view)?;
 
     process_update_external_plugin_adapter(
         asset,
@@ -97,9 +99,8 @@ pub(crate) fn update_external_plugin_adapter<'a>(
         args.update_info,
         plugin_header,
         plugin_registry,
-        ctx.accounts.asset,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        asset_view,
+        payer_view,
     )
 }
 
@@ -112,44 +113,47 @@ pub(crate) struct UpdateCollectionExternalPluginAdapterV1Args {
     pub update_info: ExternalPluginAdapterUpdateInfo,
 }
 
-pub(crate) fn update_collection_external_plugin_adapter<'a>(
-    accounts: &'a [AccountInfo<'a>],
+pub(crate) fn update_collection_external_plugin_adapter(
+    accounts: &[AccountView],
     args: UpdateCollectionExternalPluginAdapterV1Args,
 ) -> ProgramResult {
     // Accounts.
-    let ctx = UpdateCollectionExternalPluginAdapterV1Accounts::context(accounts)?;
+    let [collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if ctx.accounts.system_program.key != &solana_program::system_program::ID {
+    if system_program.address() != &pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
     let (collection, plugin_header, plugin_registry) =
-        fetch_core_data::<CollectionV1>(ctx.accounts.collection)?;
+        fetch_core_data::<CollectionV1>(collection_view)?;
     let resolved_authorities =
-        resolve_pubkey_to_authorities_collection(authority, ctx.accounts.collection)?;
+        resolve_pubkey_to_authorities_collection(authority, collection_view)?;
     let (external_registry_record, external_plugin_adapter) =
-        fetch_wrapped_external_plugin_adapter::<CollectionV1>(
-            ctx.accounts.collection,
-            None,
-            &args.key,
-        )?;
+        fetch_wrapped_external_plugin_adapter::<CollectionV1>(collection_view, None, &args.key)?;
 
     let validation_ctx = PluginValidationContext {
         accounts,
-        asset_info: None,
-        collection_info: Some(ctx.accounts.collection),
+        asset_view: None,
+        collection_view: Some(collection_view),
         self_authority: &external_registry_record.authority,
-        authority_info: authority,
+        authority_view: authority,
         resolved_authorities: Some(&resolved_authorities),
         new_owner: None,
         new_asset_authority: None,
@@ -175,23 +179,21 @@ pub(crate) fn update_collection_external_plugin_adapter<'a>(
         args.update_info,
         plugin_header,
         plugin_registry,
-        ctx.accounts.collection,
-        ctx.accounts.payer,
-        ctx.accounts.system_program,
+        collection_view,
+        payer_view,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_update_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
+fn process_update_external_plugin_adapter<T: DataBlob + SolanaAccount>(
     core: T,
     plugin: ExternalPluginAdapter,
     key: ExternalPluginAdapterKey,
     update_info: ExternalPluginAdapterUpdateInfo,
     plugin_header: Option<PluginHeaderV1>,
     plugin_registry: Option<PluginRegistryV1>,
-    account: &AccountInfo<'a>,
-    payer: &AccountInfo<'a>,
-    system_program: &AccountInfo<'a>,
+    account: &AccountView,
+    payer: &AccountView,
 ) -> ProgramResult {
     let mut plugin_registry = plugin_registry.ok_or(MplCoreError::PluginsNotInitialized)?;
     let mut plugin_header = plugin_header.ok_or(MplCoreError::PluginsNotInitialized)?;
@@ -199,10 +201,10 @@ fn process_update_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
     // Update the registry record using a mutable reference that ties back to `plugin_registry`.
     let (_, record) = find_external_plugin_adapter_mut(&mut plugin_registry, &key, account)?;
     let registry_record = record.ok_or(MplCoreError::PluginNotFound)?;
-    let old_registry_record_size = registry_record.try_to_vec()?.len() as isize;
+    let old_registry_record_size = borsh::to_vec(registry_record)?.len() as isize;
 
     registry_record.update(&update_info)?;
-    let new_registry_record_size = registry_record.try_to_vec()?.len() as isize;
+    let new_registry_record_size = borsh::to_vec(registry_record)?.len() as isize;
     let registry_record_size_diff = new_registry_record_size
         .checked_sub(old_registry_record_size)
         .ok_or(MplCoreError::NumericalOverflow)?;
@@ -213,8 +215,8 @@ fn process_update_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
     let mut new_plugin = plugin.clone();
     new_plugin.update(&update_info);
 
-    let plugin_data = plugin.try_to_vec()?;
-    let new_plugin_data = new_plugin.try_to_vec()?;
+    let plugin_data = borsh::to_vec(&plugin)?;
+    let new_plugin_data = borsh::to_vec(&new_plugin)?;
 
     // The difference in size between the new and old account which is used to calculate the new size of the account.
     let plugin_size = plugin_data.len() as isize;
@@ -245,14 +247,14 @@ fn process_update_external_plugin_adapter<'a, T: DataBlob + SolanaAccount>(
         .checked_add(plugin_size_diff)
         .ok_or(MplCoreError::NumericalOverflow)?;
 
-    resize_or_reallocate_account(account, payer, system_program, new_size as usize)?;
+    resize_or_reallocate_account(account, payer, new_size as usize)?;
 
     // SAFETY: `borrow_mut` will always return a valid pointer.
     // new_next_plugin_offset is derived from next_plugin_offset and size_diff using
     // checked arithmetic, so it will always be less than or equal to account.data_len().
     // This will fail and revert state if there is a memory violation.
     unsafe {
-        let base = account.data.borrow_mut().as_mut_ptr();
+        let base = account.try_borrow_mut().unwrap().as_mut_ptr();
         sol_memmove(
             base.add(new_next_plugin_offset as usize),
             base.add(next_plugin_offset as usize),

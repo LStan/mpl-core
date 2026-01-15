@@ -1,15 +1,13 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg, system_program};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::DecompressV1Accounts,
     plugins::{Plugin, PluginType},
     state::{AssetV1, CollectionV1, CompressionProof, Key},
     utils::{
-        load_key, rebuild_account_state_from_proof_data, resolve_authority,
-        validate_asset_permissions, verify_proof,
+        assert_signer, load_key, rebuild_account_state_from_proof_data, resolve_authority,
+        to_optional_account, validate_asset_permissions, verify_proof,
     },
 };
 
@@ -19,51 +17,50 @@ pub struct DecompressV1Args {
     compression_proof: CompressionProof,
 }
 
-pub(crate) fn decompress<'a>(
-    accounts: &'a [AccountInfo<'a>],
-    args: DecompressV1Args,
-) -> ProgramResult {
+pub(crate) fn decompress(accounts: &[AccountView], args: DecompressV1Args) -> ProgramResult {
     // Accounts.
-    let ctx = DecompressV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if *ctx.accounts.system_program.key != system_program::ID {
+    if *system_program.address() != pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    match load_key(ctx.accounts.asset, 0)? {
+    match load_key(asset_view, 0)? {
         Key::HashedAssetV1 => {
             // Verify the proof and rebuild `Asset`` struct in account space.
-            let (mut asset, plugins) = verify_proof(ctx.accounts.asset, &args.compression_proof)?;
+            let (mut asset, plugins) = verify_proof(asset_view, &args.compression_proof)?;
 
             // Increment sequence number.  Note `Asset`` will always be `Some(_)`` here
             // after rebuilding from a compression proof.
             asset.seq = asset.seq.map(|seq| seq.saturating_add(1));
 
             // Use the data from the compression proof to rebuild the account.
-            rebuild_account_state_from_proof_data(
-                asset,
-                plugins,
-                ctx.accounts.asset,
-                ctx.accounts.payer,
-                ctx.accounts.system_program,
-            )?;
+            rebuild_account_state_from_proof_data(asset, plugins, asset_view, payer_view)?;
 
             // Validate asset permissions.
             let _ = validate_asset_permissions(
                 accounts,
                 authority,
-                ctx.accounts.asset,
-                ctx.accounts.collection,
+                asset_view,
+                collection_view,
                 None,
                 None,
                 None,
@@ -81,7 +78,7 @@ pub(crate) fn decompress<'a>(
             )?;
 
             // TODO Enable compression.
-            msg!("Error: Decompression currently not available");
+            solana_program_log::log("Error: Decompression currently not available");
             Err(MplCoreError::NotAvailable.into())
         }
         Key::AssetV1 => Err(MplCoreError::AlreadyDecompressed.into()),

@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::program_error::ProgramError;
+use pinocchio::error::ProgramError;
 
 use crate::{
     plugins::{reject, PluginValidation, PluginValidationContext, ValidationResult},
@@ -8,7 +8,6 @@ use crate::{
 
 /// The immutable metadata plugin allows its authority to prevent plugin's meta from changing.
 /// The default authority for this plugin is None.
-
 #[repr(C)]
 #[derive(Clone, BorshSerialize, BorshDeserialize, Debug, PartialEq, Eq, Default)]
 pub struct ImmutableMetadata {}
@@ -37,7 +36,7 @@ mod tests {
     #[test]
     fn test_immutable_metadata_len() {
         let immutable_metadata = ImmutableMetadata {};
-        let serialized = immutable_metadata.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&immutable_metadata).unwrap();
         assert_eq!(serialized.len(), immutable_metadata.len());
     }
 }

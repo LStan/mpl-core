@@ -1,15 +1,14 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult, msg};
+use pinocchio::{error::ProgramError, AccountView, ProgramResult};
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::TransferV1Accounts,
     plugins::{ExternalPluginAdapter, HookableLifecycleEvent, Plugin, PluginType},
     state::{AssetV1, Authority, CollectionV1, CompressionProof, Key, SolanaAccount, Wrappable},
     utils::{
-        compress_into_account_space, load_key, rebuild_account_state_from_proof_data,
-        resolve_authority, validate_asset_permissions, verify_proof,
+        assert_signer, compress_into_account_space, load_key,
+        rebuild_account_state_from_proof_data, resolve_authority, to_optional_account,
+        validate_asset_permissions, verify_proof,
     },
 };
 
@@ -19,27 +18,36 @@ pub struct TransferV1Args {
     compression_proof: Option<CompressionProof>,
 }
 
-pub(crate) fn transfer<'a>(accounts: &'a [AccountInfo<'a>], args: TransferV1Args) -> ProgramResult {
+pub(crate) fn transfer(accounts: &[AccountView], args: TransferV1Args) -> ProgramResult {
     // Accounts.
-    let ctx = TransferV1Accounts::context(accounts)?;
+    let [asset_view, collection_view, payer_view, authority_view, new_owner_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let system_program = to_optional_account(system_program);
+    let log_wrapper = to_optional_account(log_wrapper);
 
     // Guards.
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if let Some(system_program) = ctx.accounts.system_program {
-        if system_program.key != &solana_program::system_program::ID {
+    if let Some(system_program) = system_program {
+        if system_program.address() != &pinocchio_system::ID {
             return Err(MplCoreError::InvalidSystemProgram.into());
         }
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    let key = load_key(ctx.accounts.asset, 0)?;
+    let key = load_key(asset_view, 0)?;
 
     match key {
         Key::HashedAssetV1 => {
@@ -47,28 +55,19 @@ pub(crate) fn transfer<'a>(accounts: &'a [AccountInfo<'a>], args: TransferV1Args
                 .compression_proof
                 .ok_or(MplCoreError::MissingCompressionProof)?;
 
-            let system_program = ctx
-                .accounts
-                .system_program
-                .ok_or(MplCoreError::MissingSystemProgram)?;
+            let _system_program = system_program.ok_or(MplCoreError::MissingSystemProgram)?;
 
             // Verify the proof and rebuild Asset struct in account space.
-            let (mut asset, plugins) = verify_proof(ctx.accounts.asset, &compression_proof)?;
+            let (mut asset, plugins) = verify_proof(asset_view, &compression_proof)?;
 
             // Set the new owner.
-            asset.owner = *ctx.accounts.new_owner.key;
+            asset.owner = *new_owner_view.address();
 
             // Use the data from the compression proof to rebuild the account.
-            rebuild_account_state_from_proof_data(
-                asset,
-                plugins,
-                ctx.accounts.asset,
-                ctx.accounts.payer,
-                system_program,
-            )?;
+            rebuild_account_state_from_proof_data(asset, plugins, asset_view, payer_view)?;
 
             // TODO Enable compressed transfer.
-            msg!("Error: Transferring compressed is currently not available");
+            solana_program_log::log("Error: Transferring compressed is currently not available");
             return Err(MplCoreError::NotAvailable.into());
         }
         Key::AssetV1 => (),
@@ -79,9 +78,9 @@ pub(crate) fn transfer<'a>(accounts: &'a [AccountInfo<'a>], args: TransferV1Args
     let (mut asset, plugin_header, plugin_registry) = validate_asset_permissions(
         accounts,
         authority,
-        ctx.accounts.asset,
-        ctx.accounts.collection,
-        Some(ctx.accounts.new_owner),
+        asset_view,
+        collection_view,
+        Some(new_owner_view),
         None,
         None,
         None,
@@ -108,28 +107,20 @@ pub(crate) fn transfer<'a>(accounts: &'a [AccountInfo<'a>], args: TransferV1Args
         });
 
         // Save the plugin registry.
-        plugin_registry.save(ctx.accounts.asset, plugin_header.plugin_registry_offset)?;
+        plugin_registry.save(asset_view, plugin_header.plugin_registry_offset)?;
     }
 
     // Set the new owner.
-    asset.owner = *ctx.accounts.new_owner.key;
+    asset.owner = *new_owner_view.address();
 
     // Reserialize the account into correct format.
     match key {
         Key::HashedAssetV1 => {
-            let system_program = ctx
-                .accounts
-                .system_program
-                .ok_or(MplCoreError::MissingSystemProgram)?;
+            let _system_program = system_program.ok_or(MplCoreError::MissingSystemProgram)?;
 
             // Compress the asset and plugin registry into account space.
-            let compression_proof = compress_into_account_space(
-                asset,
-                plugin_registry,
-                ctx.accounts.asset,
-                ctx.accounts.payer,
-                system_program,
-            )?;
+            let compression_proof =
+                compress_into_account_space(asset, plugin_registry, asset_view, payer_view)?;
 
             // Send the spl-noop event for indexing the compressed asset.
             compression_proof.wrap()
@@ -137,7 +128,7 @@ pub(crate) fn transfer<'a>(accounts: &'a [AccountInfo<'a>], args: TransferV1Args
         Key::AssetV1 => {
             // Increment sequence number only if it is `Some(_)`.
             asset.seq = asset.seq.map(|seq| seq.saturating_add(1));
-            asset.save(ctx.accounts.asset, 0)
+            asset.save(asset_view, 0)
         }
         _ => unreachable!(),
     }

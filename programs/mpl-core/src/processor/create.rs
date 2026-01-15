@@ -1,13 +1,14 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use mpl_utils::assert_signer;
-use solana_program::{
-    account_info::AccountInfo, entrypoint::ProgramResult, program::invoke,
-    program_memory::sol_memcpy, rent::Rent, system_instruction, system_program, sysvar::Sysvar,
+use pinocchio::{
+    error::ProgramError,
+    sysvars::{rent::Rent, Sysvar},
+    AccountView, ProgramResult,
 };
+use pinocchio_system::instructions::CreateAccount;
+use solana_program_memory::sol_memcpy;
 
 use crate::{
     error::MplCoreError,
-    instruction::accounts::CreateV2Accounts,
     plugins::{
         create_meta_idempotent, create_plugin_meta, initialize_external_plugin_adapter,
         initialize_plugin, CheckResult, ExternalCheckResultBits, ExternalPluginAdapter,
@@ -17,7 +18,7 @@ use crate::{
     state::{
         get_create_fee, AssetV1, Authority, CollectionV1, DataState, SolanaAccount, UpdateAuthority,
     },
-    utils::{resolve_authority, validate_asset_permissions},
+    utils::{assert_signer, resolve_authority, to_optional_account, validate_asset_permissions},
 };
 
 #[repr(C)]
@@ -51,108 +52,107 @@ impl From<CreateV1Args> for CreateV2Args {
     }
 }
 
-pub(crate) fn create_v1<'a>(accounts: &'a [AccountInfo<'a>], args: CreateV1Args) -> ProgramResult {
+pub(crate) fn create_v1(accounts: &[AccountView], args: CreateV1Args) -> ProgramResult {
     process_create(accounts, CreateV2Args::from(args))
 }
-pub(crate) fn create_v2<'a>(accounts: &'a [AccountInfo<'a>], args: CreateV2Args) -> ProgramResult {
+pub(crate) fn create_v2(accounts: &[AccountView], args: CreateV2Args) -> ProgramResult {
     process_create(accounts, args)
 }
 
-pub(crate) fn process_create<'a>(
-    accounts: &'a [AccountInfo<'a>],
-    args: CreateV2Args,
-) -> ProgramResult {
+pub(crate) fn process_create(accounts: &[AccountView], args: CreateV2Args) -> ProgramResult {
     // Accounts.
-    let ctx = CreateV2Accounts::context(accounts)?;
+    let [asset_view, collection_view, authority_view, payer_view, owner_view, update_authority_view, system_program, log_wrapper, _remaining_accounts @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    let collection_view = to_optional_account(collection_view);
+    let authority_view = to_optional_account(authority_view);
+    let owner_view = to_optional_account(owner_view);
+    let update_authority_view = to_optional_account(update_authority_view);
+    let log_wrapper = to_optional_account(log_wrapper);
+
     let rent = Rent::get()?;
 
     // Guards.
-    assert_signer(ctx.accounts.asset)?;
-    assert_signer(ctx.accounts.payer)?;
-    let authority = resolve_authority(ctx.accounts.payer, ctx.accounts.authority)?;
+    assert_signer(asset_view)?;
+    assert_signer(payer_view)?;
+    let authority = resolve_authority(payer_view, authority_view)?;
 
-    if *ctx.accounts.system_program.key != system_program::ID {
+    if *system_program.address() != pinocchio_system::ID {
         return Err(MplCoreError::InvalidSystemProgram.into());
     }
 
-    if let Some(log_wrapper) = ctx.accounts.log_wrapper {
-        if log_wrapper.key != &spl_noop::ID {
+    if let Some(log_wrapper) = log_wrapper {
+        if log_wrapper.address() != &crate::SPL_NOOP_ID {
             return Err(MplCoreError::InvalidLogWrapperProgram.into());
         }
     }
 
-    if ctx.accounts.update_authority.is_some() && ctx.accounts.collection.is_some() {
+    if update_authority_view.is_some() && collection_view.is_some() {
         return Err(MplCoreError::ConflictingAuthority.into());
     }
 
-    let (update_authority, collection) = match ctx.accounts.collection {
+    let (update_authority, collection) = match collection_view {
         Some(collection) => (
-            UpdateAuthority::Collection(*collection.key),
+            UpdateAuthority::Collection(*collection.address()),
             Some(CollectionV1::load(collection, 0)?),
         ),
         None => (
-            UpdateAuthority::Address(
-                *ctx.accounts
-                    .update_authority
-                    .unwrap_or(ctx.accounts.payer)
-                    .key,
-            ),
+            UpdateAuthority::Address(*update_authority_view.unwrap_or(payer_view).address()),
             None,
         ),
     };
 
     let new_asset = AssetV1::new(
-        *ctx.accounts
-            .owner
-            .unwrap_or(ctx.accounts.update_authority.unwrap_or(ctx.accounts.payer))
-            .key,
+        *owner_view
+            .unwrap_or(update_authority_view.unwrap_or(payer_view))
+            .address(),
         update_authority,
         args.name.clone(),
         args.uri.clone(),
     );
 
-    let serialized_data = new_asset.try_to_vec()?;
+    let serialized_data = borsh::to_vec(&new_asset)?;
 
     let serialized_data = match args.data_state {
         DataState::AccountState => serialized_data,
         DataState::LedgerState => {
             // TODO: Implement minting compressed.
-            solana_program::msg!("Error: Minting compressed is currently not available");
+            solana_program_log::log("Error: Minting compressed is currently not available");
             return Err(MplCoreError::NotAvailable.into());
         }
     };
 
-    let lamports = rent.minimum_balance(serialized_data.len()) + get_create_fee()?;
+    let lamports = rent.try_minimum_balance(serialized_data.len())? + get_create_fee()?;
 
     // CPI to the System Program.
-    invoke(
-        &system_instruction::create_account(
-            ctx.accounts.payer.key,
-            ctx.accounts.asset.key,
-            lamports,
-            serialized_data.len() as u64,
-            &crate::ID,
-        ),
-        &[
-            ctx.accounts.payer.clone(),
-            ctx.accounts.asset.clone(),
-            ctx.accounts.system_program.clone(),
-        ],
-    )?;
+    CreateAccount {
+        from: payer_view,
+        to: asset_view,
+        lamports,
+        space: serialized_data.len() as u64,
+        owner: &crate::ID,
+    }
+    .invoke()?;
 
-    sol_memcpy(
-        &mut ctx.accounts.asset.try_borrow_mut_data()?,
-        &serialized_data,
-        serialized_data.len(),
-    );
+    // SAFETY: We just created the account with the correct size.
+    unsafe {
+        sol_memcpy(
+            &mut asset_view.try_borrow_mut()?,
+            &serialized_data,
+            serialized_data.len(),
+        );
+    }
 
     if args.data_state == DataState::AccountState {
         // Validate asset permissions.
         let _ = validate_asset_permissions(
             accounts,
             authority,
-            ctx.accounts.asset,
-            ctx.accounts.collection,
+            asset_view,
+            collection_view,
             None,
             None,
             None,
@@ -176,12 +176,7 @@ pub(crate) fn process_create<'a>(
         if let Some(plugins) = args.plugins {
             if !plugins.is_empty() {
                 let (header_offset, mut plugin_header, mut plugin_registry) =
-                    create_plugin_meta::<AssetV1>(
-                        &new_asset,
-                        ctx.accounts.asset,
-                        ctx.accounts.payer,
-                        ctx.accounts.system_program,
-                    )?;
+                    create_plugin_meta::<AssetV1>(&new_asset, asset_view, payer_view)?;
                 for plugin in &plugins {
                     // TODO move into plugin validation when asset/collection is part of validation context
                     let plugin_type = PluginType::from(&plugin.plugin);
@@ -195,10 +190,10 @@ pub(crate) fn process_create<'a>(
                     {
                         let validation_ctx = PluginValidationContext {
                             accounts,
-                            asset_info: Some(ctx.accounts.asset),
-                            collection_info: ctx.accounts.collection,
+                            asset_view: Some(asset_view),
+                            collection_view,
                             self_authority: &plugin.authority.unwrap_or(plugin.plugin.manager()),
-                            authority_info: authority,
+                            authority_view: authority,
                             resolved_authorities: None,
                             new_owner: None,
                             new_asset_authority: None,
@@ -220,9 +215,8 @@ pub(crate) fn process_create<'a>(
                         header_offset,
                         &mut plugin_header,
                         &mut plugin_registry,
-                        ctx.accounts.asset,
-                        ctx.accounts.payer,
-                        ctx.accounts.system_program,
+                        asset_view,
+                        payer_view,
                     )?;
                 }
             }
@@ -231,11 +225,7 @@ pub(crate) fn process_create<'a>(
         if let Some(plugins) = args.external_plugin_adapters {
             if !plugins.is_empty() {
                 let (_, header_offset, mut plugin_header, mut plugin_registry) =
-                    create_meta_idempotent::<AssetV1>(
-                        ctx.accounts.asset,
-                        ctx.accounts.payer,
-                        ctx.accounts.system_program,
-                    )?;
+                    create_meta_idempotent::<AssetV1>(asset_view, payer_view)?;
                 for plugin_init_info in &plugins {
                     let external_check_result_bits = ExternalCheckResultBits::from(
                         ExternalPluginAdapter::check_create(plugin_init_info),
@@ -256,11 +246,11 @@ pub(crate) fn process_create<'a>(
                     if external_check_result_bits.can_reject() {
                         let validation_ctx = PluginValidationContext {
                             accounts,
-                            asset_info: Some(ctx.accounts.asset),
-                            collection_info: ctx.accounts.collection,
+                            asset_view: Some(asset_view),
+                            collection_view,
                             // External plugin adapters are always managed by the update authority.
                             self_authority: &Authority::UpdateAuthority,
-                            authority_info: authority,
+                            authority_view: authority,
                             resolved_authorities: None,
                             new_owner: None,
                             new_asset_authority: None,
@@ -283,9 +273,8 @@ pub(crate) fn process_create<'a>(
                         header_offset,
                         &mut plugin_header,
                         &mut plugin_registry,
-                        ctx.accounts.asset,
-                        ctx.accounts.payer,
-                        ctx.accounts.system_program,
+                        asset_view,
+                        payer_view,
                         None,
                     )?;
                 }
@@ -300,7 +289,7 @@ pub(crate) fn process_create<'a>(
     if let Some(mut collection) = collection {
         collection.increment_minted()?;
         collection.increment_size()?;
-        collection.save(ctx.accounts.collection.unwrap(), 0)?;
+        collection.save(collection_view.unwrap(), 0)?;
     };
 
     Ok(())

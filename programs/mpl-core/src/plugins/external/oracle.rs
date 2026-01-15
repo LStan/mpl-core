@@ -1,5 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
-use solana_program::{program_error::ProgramError, pubkey::Pubkey};
+use pinocchio::{error::ProgramError, Address};
 
 use crate::error::MplCoreError;
 
@@ -15,7 +15,7 @@ use crate::plugins::{
 pub struct Oracle {
     /// The address of the oracle, or if using the `pda` option, a program ID from which
     /// to derive a PDA.
-    pub base_address: Pubkey,
+    pub base_address: Address,
     /// Optional account specification (PDA derived from `base_address` or other available account
     /// specifications).  Note that even when this configuration is used there is still only one
     /// Oracle account specified by the adapter.
@@ -87,12 +87,12 @@ impl Oracle {
         let oracle_account = ctx
             .accounts
             .iter()
-            .find(|account| *account.key == oracle_account)
+            .find(|account| *account.address() == oracle_account)
             .ok_or(MplCoreError::MissingExternalPluginAdapterAccount)?;
 
         let offset = self.results_offset.to_offset_usize();
 
-        let oracle_data = (*oracle_account.data).borrow();
+        let oracle_data = oracle_account.try_borrow().unwrap();
         let mut oracle_data_slice = oracle_data
             .get(offset..)
             .ok_or(MplCoreError::InvalidOracleAccountData)?;
@@ -138,7 +138,7 @@ impl From<&OracleInitInfo> for Oracle {
 pub struct OracleInitInfo {
     /// The address of the oracle, or if using the `pda` option, a program ID from which
     /// to derive a PDA.
-    pub base_address: Pubkey,
+    pub base_address: Address,
     /// Initial plugin authority.
     pub init_plugin_authority: Option<Authority>,
     /// The lifecyle events for which the the external plugin adapter is active.

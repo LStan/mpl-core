@@ -1,6 +1,6 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use pinocchio::{AccountView, ProgramResult};
 use shank::ShankAccount;
-use solana_program::{account_info::AccountInfo, entrypoint::ProgramResult};
 use std::{cmp::Ordering, collections::BTreeMap};
 
 use crate::{
@@ -48,7 +48,7 @@ impl PluginRegistryV1 {
 
     pub(crate) fn check_adapter_registry(
         &self,
-        account: &AccountInfo,
+        account: &AccountView,
         key: Key,
         lifecycle_event: &HookableLifecycleEvent,
         result: &mut BTreeMap<
@@ -91,7 +91,7 @@ impl PluginRegistryV1 {
 
         for record in &mut self.external_registry {
             if record.offset > offset {
-                solana_program::msg!("Bumping Record: {:?}", record);
+                solana_msg::msg!("Bumping Record: {:?}", record);
                 record.offset = (record.offset as isize)
                     .checked_add(size_diff)
                     .ok_or(MplCoreError::NumericalOverflow)?
@@ -99,7 +99,7 @@ impl PluginRegistryV1 {
 
                 if let Some(data_offset) = record.data_offset {
                     if data_offset > offset {
-                        solana_program::msg!("Bumping Data: {:?}", record);
+                        solana_msg::msg!("Bumping Data: {:?}", record);
                         record.data_offset = Some(
                             (data_offset as isize)
                                 .checked_add(size_diff)
@@ -234,7 +234,7 @@ impl DataBlob for ExternalRegistryRecord {
 
 #[cfg(test)]
 mod tests {
-    use solana_program::pubkey::Pubkey;
+    use pinocchio::Address;
 
     use super::*;
 
@@ -245,7 +245,7 @@ mod tests {
             registry: vec![],
             external_registry: vec![],
         };
-        let serialized = registry.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&registry).unwrap();
         assert_eq!(serialized.len(), registry.len());
     }
 
@@ -267,7 +267,7 @@ mod tests {
                 RegistryRecord {
                     plugin_type: PluginType::PermanentBurnDelegate,
                     authority: Authority::Address {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                     },
                     offset: 2,
                 },
@@ -292,7 +292,7 @@ mod tests {
                 ExternalRegistryRecord {
                     plugin_type: ExternalPluginAdapterType::AppData,
                     authority: Authority::Address {
-                        address: Pubkey::default(),
+                        address: Address::default(),
                     },
                     lifecycle_checks: Some(vec![(
                         HookableLifecycleEvent::Create,
@@ -304,7 +304,7 @@ mod tests {
                 },
             ],
         };
-        let serialized = registry.try_to_vec().unwrap();
+        let serialized = borsh::to_vec(&registry).unwrap();
         assert_eq!(serialized.len(), registry.len());
     }
 
@@ -324,14 +324,14 @@ mod tests {
             RegistryRecord {
                 plugin_type: PluginType::PermanentBurnDelegate,
                 authority: Authority::Address {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                 },
                 offset: 2,
             },
         ];
 
         for record in records {
-            let serialized = record.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&record).unwrap();
             assert_eq!(serialized.len(), record.len());
         }
     }
@@ -358,7 +358,7 @@ mod tests {
             ExternalRegistryRecord {
                 plugin_type: ExternalPluginAdapterType::AppData,
                 authority: Authority::Address {
-                    address: Pubkey::default(),
+                    address: Address::default(),
                 },
                 lifecycle_checks: Some(vec![(
                     HookableLifecycleEvent::Create,
@@ -371,7 +371,7 @@ mod tests {
         ];
 
         for record in records {
-            let serialized = record.try_to_vec().unwrap();
+            let serialized = borsh::to_vec(&record).unwrap();
             assert_eq!(serialized.len(), record.len());
         }
     }

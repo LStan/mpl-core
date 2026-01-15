@@ -1,17 +1,22 @@
-use solana_program::{program_error::ProgramError, pubkey::Pubkey, rent::Rent, sysvar::Sysvar};
+use pinocchio::{
+    address::address,
+    error::ProgramError,
+    sysvars::{rent::Rent, Sysvar},
+    Address,
+};
 
 use crate::error::MplCoreError;
 
-pub(crate) const COLLECT_RECIPIENT1: Pubkey =
-    solana_program::pubkey!("8AT6o8Qk5T9QnZvPThMrF9bcCQLTGkyGvVZZzHgCw11v");
+pub(crate) const COLLECT_RECIPIENT1: Address =
+    address!("8AT6o8Qk5T9QnZvPThMrF9bcCQLTGkyGvVZZzHgCw11v");
 
-pub(crate) const COLLECT_RECIPIENT2: Pubkey =
-    solana_program::pubkey!("MmHsqX4LxTfifxoH8BVRLUKrwDn1LPCac6YcCZTHhwt");
+pub(crate) const COLLECT_RECIPIENT2: Address =
+    address!("MmHsqX4LxTfifxoH8BVRLUKrwDn1LPCac6YcCZTHhwt");
 
 const CREATE_FEE_SCALAR: usize = 87;
 const CREATE_FEE_OFFSET: u64 = 3600;
 pub fn get_create_fee() -> Result<u64, ProgramError> {
-    let rent = Rent::get()?.minimum_balance(CREATE_FEE_SCALAR);
+    let rent = Rent::get()?.try_minimum_balance(CREATE_FEE_SCALAR)?;
 
     Ok(rent
         .checked_add(CREATE_FEE_OFFSET)
@@ -20,5 +25,6 @@ pub fn get_create_fee() -> Result<u64, ProgramError> {
 
 const EXECUTE_FEE_SCALAR: usize = 7;
 pub fn get_execute_fee() -> Result<u64, ProgramError> {
-    Ok(Rent::get()?.minimum_balance(EXECUTE_FEE_SCALAR) - Rent::get()?.minimum_balance(0))
+    Ok(Rent::get()?.try_minimum_balance(EXECUTE_FEE_SCALAR)?
+        - Rent::get()?.try_minimum_balance(0)?)
 }
